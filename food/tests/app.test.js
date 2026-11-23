@@ -194,6 +194,19 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     await page.click('nav [data-view=today]'); assert.strictEqual(await page.locator('[data-entry]').count(), before);
     await shot('1b-today');
   });
+  await step('changing calories moves fat and carbs with it', async () => {
+    await page.click('nav [data-view=more]');
+    assert.strictEqual(await page.inputValue('[data-target=carbs]'), '223');
+    await page.fill('[data-target=kcal]', '2300'); await page.press('[data-target=kcal]', 'Tab');
+    await page.waitForFunction(() => document.querySelector('[data-target=carbs]').value === '273');
+    assert.strictEqual(await page.inputValue('[data-target=fat]'), '81');
+    await page.fill('[data-target=fat]', '75'); await page.press('[data-target=fat]', 'Tab');
+    await page.waitForFunction(() => document.querySelector('[data-target=carbs]').value === '286');
+    await page.fill('[data-target=kcal]', '2000'); await page.press('[data-target=kcal]', 'Tab');
+    await page.waitForFunction(() => document.querySelector('[data-target=fat]').value === '65');
+    await shot('5-targets');
+    await page.click('nav [data-view=today]'); assert.match(await page.textContent('#main'), /\/ 2000 kcal/);
+  });
   assert.deepStrictEqual(errors, []);
   console.log(n + ' app tests passed'); await browser.close(); server.close();
 })().catch(e => { console.error(e); process.exit(1); });

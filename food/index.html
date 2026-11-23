@@ -88,7 +88,7 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 /* ===================== Food log: storage and screen =====================
    All arithmetic and parsing is in logic.js (global F). The food database is cnf.js (global CNF).
    Everything the user enters stays on this device, in IndexedDB. See README.md. */
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const $ = s => document.querySelector(s);
 const h = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { foods: [], recipes: [], log: [], kv: {}, date: F.ymd(new Date()), today: F.ymd(new Date()), view: 'today', index: [], cnf: new Map(), foodsTab: 'recipes' };
@@ -153,6 +153,8 @@ function resolve(ref) {
 function targets() {
   const t = {}; const saved = S.kv.targets || {};
   for (const n of F.NUTRIENTS) t[n.key] = Object.assign({ target: n.target, max: n.max }, saved[n.key] || {});
+  const m = F.macroTargets(t.kcal.target, t.protein.target, saved.fat && saved.fat.target);
+  t.fat.target = m.fat; t.carbs.target = m.carbs;
   return t;
 }
 
@@ -666,12 +668,16 @@ function renderMore() {
     '<button class="primary" id="xlsx" style="width:100%;margin-bottom:8px">Export a spreadsheet (.xlsx)</button><div class="grid2"><button id="backup">Save a backup file</button><button id="restore">Restore a backup</button></div>' +
     '<input id="rfile" type="file" accept="application/json,.json" style="display:none"></div>' +
     '<h2>Daily targets</h2><div class="card"><div class="small dim" style="margin-bottom:8px">General adult reference values to start with. Change any of them. Sodium and saturated fat are ceilings.</div><div class="grid2">' +
-    F.NUTRIENTS.filter(n => n.target || n.max).map(n => '<div><label>' + n.name + ' (' + n.unit + ')</label><input type="number" inputmode="decimal" step="any" data-target="' + n.key + '" value="' + (T[n.key].target || T[n.key].max) + '"></div>').join('') + '</div></div>' +
+    F.NUTRIENTS.filter(n => n.target || n.max).map(n => '<div><label>' + n.name + ' (' + n.unit + (n.key === 'carbs' ? ', the rest' : '') + ')</label><input type="number" inputmode="decimal" step="any" data-target="' + n.key + '" value="' + (T[n.key].target || T[n.key].max) + '"' + (n.key === 'carbs' ? ' disabled style="opacity:.6"' : '') + '></div>').join('') + '</div>' +
+    '<div class="small dim" id="split" style="margin-top:8px">' + ['protein', 'fat', 'carbs'].map(k => F.NUTRIENTS.find(x => x.key === k).name + ' ' + Math.round(T[k].target * (k === 'fat' ? 9 : 4) / T.kcal.target * 100) + '%').join(' · ') +
+    ' of calories. Carbs fill what protein and fat leave. When you change calories, fat keeps its share and protein stays in grams.</div></div>' +
     '<div class="small dim" style="text-align:center;margin:16px 0">Food log ' + VERSION + ' · food values: Canadian Nutrient File 2026, Health Canada · nothing leaves this phone</div>';
   document.querySelectorAll('[data-target]').forEach(inp => inp.onchange = async () => {
     const n = F.NUTRIENTS.find(x => x.key === inp.dataset.target), v = parseFloat(inp.value); if (!(v > 0)) return;
-    const saved = Object.assign({}, S.kv.targets); saved[n.key] = n.target ? { target: v } : { max: v };
-    try { await kvSet('targets', saved); toast('Saved'); } catch (e) { fail(e); }
+    const saved = Object.assign({}, S.kv.targets), before = targets();
+    if (n.key === 'kcal' && saved.fat && saved.fat.target) saved.fat = { target: Math.round(saved.fat.target * v / before.kcal.target) };
+    saved[n.key] = n.target ? { target: v } : { max: v }; delete saved.carbs;
+    try { await kvSet('targets', saved); toast('Saved'); if (['kcal', 'protein', 'fat'].includes(n.key)) renderMore(); } catch (e) { fail(e); }
   });
   $('#xlsx').onclick = exportXlsx; $('#backup').onclick = saveBackup;
   $('#restore').onclick = () => $('#rfile').click();

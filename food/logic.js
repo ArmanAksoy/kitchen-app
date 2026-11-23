@@ -453,7 +453,17 @@ const F = (() => {
     return out;
   }
 
-  return { NUTRIENTS, KEYS, LABEL_KEYS, EXTRA_LABEL_KEYS, norm, num, parseQuick, density, pieceMeasure, amountFor, normCode,
+  /* Macro targets follow the calorie target. Protein is set in grams (it depends on body weight,
+     not on calories). Fat keeps its share of calories: 70 g of 2000 kcal by default. Carbs are what
+     is left, so protein*4 + fat*9 + carbs*4 always equals the calorie target. */
+  const FAT_SHARE = 70 * 9 / 2000;
+  function macroTargets(kcal, protein, fat) {
+    if (!(fat > 0)) fat = Math.round(kcal * FAT_SHARE / 9);
+    const carbs = Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4));
+    return { protein, fat, carbs };
+  }
+
+  return { NUTRIENTS, KEYS, macroTargets, LABEL_KEYS, EXTRA_LABEL_KEYS, norm, num, parseQuick, density, pieceMeasure, amountFor, normCode,
     indexItem, search, scale, sum, recipePer100, round, parseLabel, servingToPer100, ymd, addDays, weekAverage, copyEntries,
     logTable, dayTable, xlsx };
 })();

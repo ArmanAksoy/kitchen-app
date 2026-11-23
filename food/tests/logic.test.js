@@ -9,6 +9,12 @@ const per100 = code => { const f = CNF.foods.find(x => x[0] === code); const o =
 const index = CNF.foods.map(f => F.indexItem({ ref: { t: 'c', id: f[0] }, name: f[1], alt: f[2], group: f[3] }));
 const top = (q, uses) => F.search(index, q, uses || {}, 5).map(i => i.name);
 
+t('macro targets add up to the calorie target', () => {
+  assert.deepStrictEqual(F.macroTargets(2000, 120), { protein: 120, fat: 70, carbs: 223 });
+  assert.deepStrictEqual(F.macroTargets(2300, 120), { protein: 120, fat: 81, carbs: 273 });
+  assert.deepStrictEqual(F.macroTargets(2300, 150, 75), { protein: 150, fat: 75, carbs: 256 });
+  assert.strictEqual(F.macroTargets(1000, 300).carbs, 0);
+});
 t('database keys match the nutrient list', () => assert.deepStrictEqual(CNF.keys.slice().sort(), F.KEYS.slice().sort()));
 t('quick entry forms', () => {
   assert.deepStrictEqual(F.parseQuick('130 g banana'), { query: 'banana', amount: 130, unit: 'g' });
