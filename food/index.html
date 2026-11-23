@@ -81,14 +81,14 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 <div class="sheetbg" id="sheetbg"><div class="sheet" id="sheet"></div></div>
 <div id="toast"></div>
 
-<script src="logic.js"></script>
+<script src="logic.js?v=1.3.2"></script>
 <script src="cnf.js"></script>
 <script>
 'use strict';
 /* ===================== Food log: storage and screen =====================
    All arithmetic and parsing is in logic.js (global F). The food database is cnf.js (global CNF).
    Everything the user enters stays on this device, in IndexedDB. See README.md. */
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const $ = s => document.querySelector(s);
 const h = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { foods: [], recipes: [], log: [], kv: {}, date: F.ymd(new Date()), today: F.ymd(new Date()), view: 'today', index: [], cnf: new Map(), foodsTab: 'recipes' };
@@ -153,8 +153,7 @@ function resolve(ref) {
 function targets() {
   const t = {}; const saved = S.kv.targets || {};
   for (const n of F.NUTRIENTS) t[n.key] = Object.assign({ target: n.target, max: n.max }, saved[n.key] || {});
-  const m = F.macroTargets(t.kcal.target, t.protein.target, saved.fat && saved.fat.target);
-  t.fat.target = m.fat; t.carbs.target = m.carbs;
+  if (F.macroTargets) { const m = F.macroTargets(t.kcal.target, t.protein.target, saved.fat && saved.fat.target); t.fat.target = m.fat; t.carbs.target = m.carbs; }
   return t;
 }
 

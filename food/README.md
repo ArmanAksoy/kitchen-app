@@ -43,7 +43,7 @@ The amount screen asks **How many** and shows quick buttons: **½, 1, 1½, 2** s
 - Editing or deleting a recipe or a packaged food never changes what is already in the diary. Changing the amount of an old line rescales the values it was logged with (since 1.3.0).
 - A recipe that includes a packaged food shows "x of y items" on vitamins: the label gave none, so the number is a minimum.
 
-### Daily targets (More screen, since 1.3.1)
+### Daily targets (More screen, since 1.3.2)
 - Set **Energy** and **Protein**. **Fat** follows calories: change calories and fat keeps its share (about 31% by default). **Carbs** are not typed: they are whatever calories protein and fat leave, so the three always add up to the calorie target.
 - You can still type your own fat. Protein never moves on its own, since it depends on body weight, not calories.
 - Under the boxes, a line shows the split in % of calories.
