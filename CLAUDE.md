@@ -4,7 +4,7 @@ Read this whole file before changing anything. It holds the owner's decisions, t
 
 ## Direction change, November 2026
 
-Arman set the receipts, food cost and budget roadmap below aside for now. What he uses and wants worked on is the **food log in `food/`**: a standalone, offline app that records what he eats with macros and micronutrients, with no external AI and no backend. It shares nothing with the receipts app. Read `food/README.md` before touching it. Everything below this section describes the receipts app at the repo root, which stays as it is until he asks for it again.
+Arman set the receipts, food cost and budget roadmap below aside for now. What he uses and wants worked on is the **food log in `food/`**: a standalone, offline app that records what he eats with macros and micronutrients, with no external AI and no backend. Since 1.4.0 (November 30, 2026, at his request) it can also sync both ways with his Google Sheet through the receipts app's Apps Script backend, unchanged; that is the only thing the two share, and the food log still works fully offline without it. Read `food/README.md` before touching it. Everything below this section describes the receipts app at the repo root, which stays as it is until he asks for it again.
 
 ## Who this is for
 

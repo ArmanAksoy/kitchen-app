@@ -3,6 +3,8 @@
 const { chromium } = require(process.env.PLAYWRIGHT || 'playwright-core');
 const assert = require('assert'), path = require('path'), fs = require('fs'), http = require('http');
 const root = path.join(__dirname, '..'), shots = process.env.SHOTS;
+const { loadBackend } = require('../../fake-google');          /* the real Code.gs of the receipts app, on fake Google services */
+const SHEET_URL = 'https://script.google.com/macros/s/TESTDEPLOY/exec';
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.gz': 'application/gzip' };
 const server = http.createServer((q, r) => { const f = path.join(root, decodeURIComponent(q.url.split('?')[0]).replace(/\/$/, '/index.html'));
   fs.readFile(f, (e, b) => { if (e) { r.writeHead(404); return r.end(); } r.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' }); r.end(b); }); });
@@ -14,6 +16,15 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
   /* Chrome on Android reads barcodes on the phone (BarcodeDetector); desktop Chromium has no reader, so the test plays it. */
   await ctx.addInitScript(() => { window.BarcodeDetector = class { static async getSupportedFormats() { return ['ean_13', 'upc_a']; }
     async detect() { return window.__barcode ? [{ rawValue: window.__barcode }] : []; } }; });
+  const backend = loadBackend({ props: {} }); backend.gs.setup();
+  const book = backend.books[backend.props.SHEET_ID], tab = n => (book.getSheetByName(n) ? book.getSheetByName(n).records() : []);
+  let sheetUp = true;
+  await ctx.route(SHEET_URL, async route => {
+    if (!sheetUp) return route.abort();
+    assert.strictEqual(route.request().headers()['content-type'], 'text/plain;charset=utf-8');      // must stay a CORS-simple request
+    const out = backend.gs.doPost({ postData: { contents: route.request().postData() } });
+    await route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: out.text });
+  });
   const page = await ctx.newPage(); const errors = [];
   page.on('pageerror', e => errors.push(String(e))); page.on('console', m => { if (m.type() === 'error' && !/Estimating resolution|Detected \d+ diacritics/.test(m.text())) errors.push(m.text()); });   // the reader's own chatter is not an error
   const shot = async n => { if (shots) await page.screenshot({ path: path.join(shots, n + '.png'), fullPage: false }); };
@@ -206,6 +217,62 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     await page.waitForFunction(() => document.querySelector('[data-target=fat]').value === '65');
     await shot('5-targets');
     await page.click('nav [data-view=today]'); assert.match(await page.textContent('#main'), /\/ 2000 kcal/);
+  });
+  await step('sheet: connects with the receipts app link and sends the diary, recipes and foods', async () => {
+    const entries = await page.evaluate(() => S.log.length), recipes = await page.evaluate(() => S.recipes.length);
+    await page.click('nav [data-view=more]');
+    const link = 'https://armanaksoy.github.io/kitchen-app/#c=' + Buffer.from(JSON.stringify({ u: SHEET_URL, t: backend.props.TOKEN, s: 1 })).toString('base64url');
+    await page.fill('#connText', link); await page.click('#connGo');
+    await page.waitForSelector('#syncGo'); await page.evaluate(() => syncing);
+    await page.waitForFunction(() => !syncing && S.kv.syncInfo);
+    assert.strictEqual(tab('Food diary').length, entries); assert.strictEqual(tab('Food recipes').length, recipes);
+    assert.ok(tab('Food packaged').length >= 1);
+    assert.strictEqual(typeof tab('Food diary')[0].date, 'string');                     // dates stay text in the sheet
+    await shot('6-sheet');
+  });
+  await step('sheet: inbox rows become foods, recipes and diary lines; a bad row is put back with an error', async () => {
+    const before = await page.evaluate(() => S.log.length);
+    backend.call({ token: backend.props.TOKEN, action: 'append', tab: 'Food inbox', rows: [
+      { id: 'c1', kind: 'log', data: '400 g Sheet chili', date: '2026-11-29', time: '19:30' },
+      { id: 'c2', kind: 'recipe', data: JSON.stringify({ name: 'Sheet chili', batch_g: 4000, portion_g: 400, items: [{ code: 2683, g: 1000 }, { name: 'banana', g: 500 }] }) },
+      { id: 'c3', kind: 'food', data: 'Name: Croissant sheet\nPer 1 croissant (80 g)\nCalories 340\nFat 19 g\nCarbohydrate 37 g\nProtein 6 g\nSodium 310 mg' },
+      { id: 'c4', kind: 'log', data: '1 Croissant sheet' },
+      { id: 'c5', kind: 'log', data: '100 g zzqqxx nothing' }] });
+    await page.evaluate(() => syncNow(true));
+    assert.strictEqual(await page.evaluate(() => S.log.length), before + 2);
+    const chili = await page.evaluate(() => S.log.find(e => e.name === 'Sheet chili'));
+    assert.strictEqual(chili.date, '2026-11-29'); assert.strictEqual(chili.time, '19:30'); assert.strictEqual(chili.amount, 400);
+    const croissant = await page.evaluate(() => S.log.find(e => e.name === 'Croissant sheet'));
+    assert.strictEqual(croissant.amount, 80); assert.strictEqual(Math.round(croissant.nut.kcal), 340);           // "1" = one serving, never 1 g
+    const inbox = tab('Food inbox');
+    assert.strictEqual(inbox.length, 1); assert.strictEqual(inbox[0].id, 'c5'); assert.match(inbox[0].error, /no food matches/);
+    assert.ok(tab('Food diary').some(r => r.food === 'Sheet chili' && r.date === '2026-11-29'));                 // and it is copied back to the diary tab
+    assert.ok(tab('Food recipes').some(r => r.name === 'Sheet chili' && r.portions === 10));
+    await page.evaluate(() => syncNow(false));
+    assert.strictEqual(await page.evaluate(() => S.log.length), before + 2);                                     // taken in once, never twice
+    await page.click('nav [data-view=more]'); assert.match(await page.textContent('#syncLine'), /1 inbox row could not be used/);
+  });
+  await step('sheet: edits and deletions on the phone reach the sheet; a delete row in the inbox works too', async () => {
+    const id = await page.evaluate(() => S.log.find(e => e.name === 'Croissant sheet').id);
+    await page.click('nav [data-view=today]'); await page.evaluate(() => { S.date = '2026-11-29'; render(); });
+    await page.click('[data-entry]:has-text("Sheet chili")'); await page.click('#del'); await page.waitForSelector('#sheetbg.on', { state: 'detached' });
+    await page.evaluate(() => syncNow(false));
+    assert.ok(!tab('Food diary').some(r => r.food === 'Sheet chili'));
+    backend.call({ token: backend.props.TOKEN, action: 'append', tab: 'Food inbox', rows: [{ id: 'c6', kind: 'delete', data: id }] });
+    await page.evaluate(() => syncNow(false));
+    assert.ok(!(await page.evaluate(i => S.log.some(e => e.id === i), id))); assert.ok(!tab('Food diary').some(r => r.id === id));
+    await page.evaluate(() => { S.date = S.today; render(); });
+  });
+  await step('sheet: offline is not an error the user has to handle; the token never goes into a backup file', async () => {
+    sheetUp = false; await page.click('nav [data-view=more]');
+    await page.evaluate(() => syncNow(false)); await page.click('nav [data-view=more]');
+    assert.match(await page.textContent('#syncLine'), /Stopped/);
+    sheetUp = true; errors.splice(0, errors.length, ...errors.filter(e => !/ERR_FAILED/.test(e)));        // the browser logs the refused request itself
+    await page.evaluate(() => syncNow(false)); await page.click('nav [data-view=more]');
+    assert.doesNotMatch(await page.textContent('#syncLine'), /Stopped/);
+    const [d] = await Promise.all([page.waitForEvent('download'), page.click('#backup')]);
+    const file = path.join(require('os').tmpdir(), 'foodlog-backup-sync.json'); await d.saveAs(file);
+    const text = fs.readFileSync(file, 'utf8'); assert.ok(!text.includes(backend.props.TOKEN)); assert.ok(!/"conn"/.test(text));
   });
   assert.deepStrictEqual(errors, []);
   console.log(n + ' app tests passed'); await browser.close(); server.close();

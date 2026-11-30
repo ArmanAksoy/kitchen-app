@@ -145,7 +145,9 @@ function loadBackend(options) {
     }
   };
   vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'backend', 'Code.gs'), 'utf8'), sandbox, { filename: 'Code.gs' });
+  // Code.gs sits at the repo root since the files were flattened; the old backend/ path is kept as a fallback.
+  const codePath = [path.join(__dirname, 'Code.gs'), path.join(__dirname, '..', 'backend', 'Code.gs')].find(f => fs.existsSync(f));
+  vm.runInContext(fs.readFileSync(codePath, 'utf8'), sandbox, { filename: 'Code.gs' });
 
   /** Sends one request the way the app does and returns the parsed answer. */
   const call = body => JSON.parse(sandbox.doPost({ postData: { contents: JSON.stringify(body) } }).text);

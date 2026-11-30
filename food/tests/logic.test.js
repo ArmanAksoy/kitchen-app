@@ -179,5 +179,26 @@ t('barcodes match with or without leading zeros', () => {
   assert.strictEqual(F.normCode('060383035527'), F.normCode('0060383035527'));
   assert.strictEqual(F.normCode('123'), '');
 });
+t('sheet sync: rows, change detection, connection, inbox lines', () => {
+  const e = { id: 'e1', date: '2026-11-30', time: '08:05', name: 'Egg', amount: 100, unit: 'g', qty: 2, measure: '1 large egg', source: 'database', nut: F.scale({ kcal: 143, protein: 12.6 }, 100) };
+  const row = F.diaryRow(e);
+  assert.strictEqual(row.how_much, '2 x 1 large egg'); assert.strictEqual(row.kcal_kcal, 143); assert.strictEqual(row.vitc_mg, '');      // unknown stays empty, never 0
+  const p1 = F.syncPlan([row], {});
+  assert.strictEqual(p1.upserts.length, 1); assert.deepStrictEqual(p1.removes, []);
+  assert.deepStrictEqual(F.syncPlan([row], p1.next).upserts, []);                                                 // unchanged: nothing sent
+  const p3 = F.syncPlan([F.diaryRow(Object.assign({}, e, { amount: 150 }))], p1.next);
+  assert.deepStrictEqual(p3.removes, ['e1']); assert.strictEqual(p3.upserts.length, 1);                            // changed: replaced
+  assert.deepStrictEqual(F.syncPlan([], p1.next).removes, ['e1']);                                                 // deleted on the phone
+  const link = 'https://armanaksoy.github.io/kitchen-app/#c=' + Buffer.from(JSON.stringify({ u: 'https://script.google.com/macros/s/AB-c_1/exec', t: 'abcdefghij0123456789xyz', s: 1 })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  assert.deepStrictEqual(F.parseConnection(link), { url: 'https://script.google.com/macros/s/AB-c_1/exec', token: 'abcdefghij0123456789xyz' });
+  assert.deepStrictEqual(F.parseConnection(' https://script.google.com/macros/s/AB-c_1/exec\nabcdefghij0123456789xyz '), { url: 'https://script.google.com/macros/s/AB-c_1/exec', token: 'abcdefghij0123456789xyz' });
+  assert.strictEqual(F.parseConnection('hello'), null);
+  assert.deepStrictEqual(F.tableRows(['ID', 'kind', 'data'], [['a', 'log', '2 eggs'], ['', '', '']]), [{ id: 'a', kind: 'log', data: '2 eggs' }]);
+  assert.deepStrictEqual(F.parseInboxLog('390 g Mercimek'), { code: null, query: 'Mercimek', parsed: { query: 'Mercimek', amount: 390, unit: 'g' } });
+  assert.deepStrictEqual(F.parseInboxLog('{"code":2683,"g":130}'), { code: 2683, query: '', parsed: { amount: 130, unit: 'g' } });
+  assert.strictEqual(F.parseInboxLog('{"code":2683}'), null);
+  const r = F.recipeRow({ id: 'r1', name: 'Chili', portion_g: 400, weight: 4000, per100: F.scale({ kcal: 100, protein: 8 }, 100), items: [{ name: 'Beans', amount: 1000, unit: 'g' }] });
+  assert.strictEqual(r.portions, 10); assert.strictEqual(r.kcal_per_portion, 400); assert.strictEqual(r.ingredients, 'Beans 1000 g');
+});
 console.log(n + ' logic tests passed');
 for (const q of (process.env.SHOW || '').split(';').filter(Boolean)) console.log(q, '->', top(q));

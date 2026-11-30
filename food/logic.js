@@ -463,8 +463,83 @@ const F = (() => {
     return { protein, fat, carbs };
   }
 
+  /* ---------- Google Sheet sync (since 1.4.0) ----------
+     The sheet is optional. Four tabs: three copies the app keeps up to date (diary, recipes, packaged foods),
+     and an inbox where Claude or Arman adds rows that the app takes in and then deletes.
+     Rows are objects keyed by column name: the backend creates any column it does not know yet. */
+  const TABS = { diary: 'Food diary', recipes: 'Food recipes', foods: 'Food packaged', inbox: 'Food inbox' };
+  const r1 = v => (v === null || v === undefined || !isFinite(v)) ? '' : Math.round(v * 10) / 10;
+  function diaryRow(e) {
+    const row = { id: e.id, date: e.date, time: e.time || '', food: e.name, amount: r1(e.amount), unit: e.unit,
+      how_much: e.measure ? r1(e.qty) + ' x ' + e.measure : '', source: e.source || '' };
+    for (const n of NUTRIENTS) row[n.key + '_' + n.unit] = cell(e.nut[n.key]);
+    return row;
+  }
+  function recipeRow(r) {
+    const p = r.portion_g > 0 ? scale(r.per100, r.portion_g) : {};
+    return { id: r.id, name: r.name, portion_g: r.portion_g || '', batch_g: r1(r.weight), portions: r.portion_g > 0 ? r1(r.weight / r.portion_g) : '',
+      kcal_per_portion: r1(p.kcal), protein_per_portion: r1(p.protein), carbs_per_portion: r1(p.carbs), fat_per_portion: r1(p.fat), fibre_per_portion: r1(p.fibre),
+      kcal_per_100g: r1(r.per100.kcal), protein_per_100g: r1(r.per100.protein),
+      ingredients: (r.items || []).map(it => it.name + ' ' + r1(it.amount) + ' ' + it.unit).join('; ') };
+  }
+  function foodRow(f) {
+    const row = { id: f.id, name: f.name, barcode: f.code || '', unit: f.unit, serving: f.serving, serving_name: f.servingLabel || '', package: f.pack || '' };
+    for (const k of LABEL_KEYS.concat(EXTRA_LABEL_KEYS)) row[k + '_per_serving'] = f.vals[k] === undefined ? '' : f.vals[k];
+    return row;
+  }
+  /* A short fingerprint of a row, to send only what changed since the last sync. */
+  function rowHash(row) {
+    const s = JSON.stringify(Object.keys(row).sort().map(k => [k, row[k]]));
+    let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36) + s.length.toString(36);
+  }
+  /* rows: what the app has now. sent: { id: hash } of what the sheet holds.
+     upserts: rows to (re)write; removes: ids to delete first (changed or gone); next: the new { id: hash }. */
+  function syncPlan(rows, sent) {
+    sent = sent || {};
+    const upserts = [], removes = [], next = {}, seen = new Set();
+    for (const row of rows) {
+      const hsh = rowHash(row); next[row.id] = hsh; seen.add(row.id);
+      if (sent[row.id] !== hsh) { upserts.push(row); if (sent[row.id]) removes.push(row.id); }
+    }
+    for (const id of Object.keys(sent)) if (!seen.has(id)) removes.push(id);
+    return { upserts, removes, next };
+  }
+  /* The read action returns headers + arrays; turn them into objects, skipping empty lines. */
+  function tableRows(headers, rows) {
+    const keys = (headers || []).map(x => String(x).trim().toLowerCase());
+    return (rows || []).map(r => { const o = {}; keys.forEach((k, i) => { if (k) o[k] = r[i] === null || r[i] === undefined ? '' : String(r[i]).trim(); }); return o; })
+      .filter(o => Object.values(o).some(v => v !== ''));
+  }
+  /* The connection can be pasted as the receipts app's link (...#c=...), or as the web app URL and the token. */
+  function parseConnection(text) {
+    const t = String(text || '').trim();
+    const m = t.match(/[#&]c=([A-Za-z0-9_-]+)/);
+    if (m) {
+      try {
+        const b = m[1].replace(/-/g, '+').replace(/_/g, '/');
+        const raw = typeof atob === 'function' ? atob(b) : Buffer.from(b, 'base64').toString('binary');
+        const c = JSON.parse(decodeURIComponent(escape(raw)));
+        if (c.u && c.t) return { url: String(c.u), token: String(c.t) };
+      } catch (e) { return null; }
+    }
+    const url = (t.match(/https:\/\/script\.google(?:usercontent)?\.com\/\S+?\/exec\b/) || [])[0];
+    const token = t.replace(url || '', ' ').split(/\s+/).find(w => /^[A-Za-z0-9]{20,}$/.test(w));
+    return url && token ? { url, token } : null;
+  }
+  /* A diary line from the inbox: "390 g Mercimek", "2 eggs", or {"code":2683,"g":130} / {"name":"Mercimek","g":390}. */
+  function parseInboxLog(data) {
+    const t = String(data || '').trim();
+    if (t.startsWith('{')) {
+      let d; try { d = JSON.parse(t); } catch (e) { return null; }
+      const g = Number(d.g || d.ml); if (!(g > 0)) return null;
+      return { code: d.code ? Number(d.code) : null, query: d.name ? String(d.name) : '', parsed: { amount: g, unit: d.ml ? 'ml' : 'g' } };
+    }
+    const p = parseQuick(t); return p.query ? { code: null, query: p.query, parsed: p } : null;
+  }
+
   return { NUTRIENTS, KEYS, macroTargets, LABEL_KEYS, EXTRA_LABEL_KEYS, norm, num, parseQuick, density, pieceMeasure, amountFor, normCode,
     indexItem, search, scale, sum, recipePer100, round, parseLabel, servingToPer100, ymd, addDays, weekAverage, copyEntries,
-    logTable, dayTable, xlsx };
+    logTable, dayTable, xlsx, TABS, diaryRow, recipeRow, foodRow, rowHash, syncPlan, tableRows, parseConnection, parseInboxLog };
 })();
 if (typeof module !== 'undefined') module.exports = F;

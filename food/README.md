@@ -4,9 +4,9 @@ A phone app that records what Arman eats, with calories, macros, vitamins and mi
 
     https://armanaksoy.github.io/kitchen-app/food/
 
-Nothing is sent anywhere. There is no account, no Google Sheet, no AI service and no backend. The food database, the label reader and all the data sit on the phone. Once the app has been opened one time with a connection, it works offline.
+There is no account and no AI service. The food database, the label reader and all the data sit on the phone. Once the app has been opened one time with a connection, it works offline.
 
-This folder is independent from the receipts app at the root of the repo. The two share nothing.
+Optional since 1.4.0: the app keeps a copy in his Google Sheet ("Kitchen app") and takes in what is added to its Food inbox tab, so Claude can add foods, recipes and meals there directly. It goes through the Apps Script web app already set up for the receipts app at the root of the repo; that is the only thing the two apps share. Without a connection, nothing leaves the phone.
 
 ## For Arman
 
@@ -48,6 +48,17 @@ The amount screen asks **How many** and shows quick buttons: **½, 1, 1½, 2** s
 - You can still type your own fat. Protein never moves on its own, since it depends on body weight, not calories.
 - Under the boxes, a line shows the split in % of calories.
 
+### Google Sheet (More screen, since 1.4.0)
+Connect once:
+1. Open the receipts app (`https://armanaksoy.github.io/kitchen-app/`), tap the gear, tap **Copy link**.
+2. Open the food log, **More > Google Sheet**, paste the link in the box (if the box is already filled, skip this), tap **Connect**.
+
+After that it runs by itself whenever the phone is online: when the app opens, a few seconds after every change, and every 10 minutes while it is open. Offline it simply waits. The card shows the last sync, and **Sync now** forces one.
+
+What appears in the sheet:
+- **Food diary**, **Food recipes**, **Food packaged**: copies of what is on the phone, one row per item. Do not edit these by hand: the app overwrites them. To change something, change it in the app or use the inbox.
+- **Food inbox**: where Claude (or you) adds things. The app takes each row in and deletes it. A row it cannot use stays, with the reason in an `error` column; fix it and clear `error`, or delete the row.
+
 ### Spreadsheet and backup (More screen)
 - **Export a spreadsheet** makes one .xlsx file with four tabs: every entry, totals per day, recipes, packaged foods. It opens in Excel or Google Sheets.
 - **Save a backup file** makes one file with everything. **Restore a backup** puts it back, on this phone or a new one. Since 1.3.0 a restore adds to what is on the phone and never deletes: restoring an old file by mistake cannot erase newer entries. Do it now and then: if Chrome's data for this site is cleared, the diary is gone and the backup is the only copy.
@@ -62,7 +73,8 @@ Read this before changing anything, together with `../CLAUDE.md` for who the own
 - Simple to use, modelled on Cronometer, which he liked. Logging must take seconds or he stops doing it.
 - Budget, receipts and food cost are set aside for now. Do not wire this app to the receipts app unless he asks.
 - He does not fill databases. The food database ships with the app.
-- The Google Drive and Sheets route of the old app was slow and tiresome. Export is a file, on demand.
+- The Google Drive route of the old app (files dropped in a folder, a trigger every 5 minutes) was slow and tiresome. Export is a file, on demand.
+- November 30, 2026: he asked for the app to sync with a Google Sheet when it can, so that Claude can enter things directly instead of him going through the app each time. Both ways, same sheet and backend as the receipts app. The phone stays the source of truth and works offline.
 
 ### Files
 | Path | Role |
@@ -82,6 +94,24 @@ Read this before changing anything, together with `../CLAUDE.md` for who the own
 - `kv`: `targets`, `uses` and `last` (drive search ranking and the Recent list), `favs` (starred refs as `t:id` strings, in the order starred), `firstOpen`, `lastBackup`.
 
 A ref is `{t, id}`: `c` = database food code, `u` = packaged food, `r` = recipe.
+
+### Google Sheet sync (since 1.4.0)
+Transport: the receipts backend (`Code.gs` at the repo root), actions `ping`, `read`, `append`, `remove`. No change to `Code.gs` was needed, so nothing to redeploy. Calls are text/plain POSTs (no CORS preflight). The connection (`url`, `token`, `sheetUrl`) is kept in `kv.conn`; `kv.sent` holds a fingerprint per row already in each copy tab, `kv.inboxDone` the inbox ids already taken in, `kv.syncInfo` the last result. Those four keys never go into a backup file, and a restore ignores them.
+
+Copy tabs (app to sheet), one row per `id`, columns from `F.diaryRow`, `F.recipeRow`, `F.foodRow`. `F.syncPlan` compares fingerprints: a changed row is removed by id and appended again, a row deleted on the phone is removed. Progress is saved after each call, so an interrupted sync never appends a row twice.
+
+**Food inbox** (sheet to app). Columns, created by whoever writes first: `id` (required, any unique text), `kind`, `data`, `date`, `time`, and optionally `barcode` and `package` for a food. `error` is filled by the app.
+
+| kind | data |
+|---|---|
+| `food` | The label text block, per serving, same as `#food=` links (see below). Same name as an existing food updates it. |
+| `recipe` | The recipe JSON block, same as below. All ingredients must resolve, or the row is refused. Same name updates the recipe. |
+| `log` | `390 g Mercimek`, `2 eggs`, `1 Croissant` (one serving of an own food), or `{"code":2683,"g":130}` / `{"name":"Mercimek","g":390}`. Own recipes and foods with that exact name come first, then the search. `date` (YYYY-MM-DD) and `time` (HH:MM) are optional: today and now by default. |
+| `delete` | An id from a copy tab (`e...` diary, `u...` packaged, `r...` recipe). |
+
+Order inside one sync: foods, recipes, deletes, then log lines, so a log line can name a food or recipe added in the same batch. Each row is its own save: a bad row does not block the others; it is removed and appended again with `error`, and rows with `error` are skipped until it is cleared. Log lines from the inbox carry `via: 'sheet'`. Their date and amount are written to the Food diary tab on the same sync, which is how to check them.
+
+For Claude writing to the sheet: the spreadsheet is "Kitchen app" in his Drive. Write plain values only (his Sheets locale is French: no formulas). Write `date` and `time` as text if possible; a cell the sheet turned into a date or time still works, because `read` sends it as `yyyy-MM-ddTHH:mm:ss` and the app takes the date or the time out of it.
 
 ### Rules that come from bugs in the old app
 - **Unknown is not zero.** A nutrient the source does not give is `null`, never 0. Sums count how many entries lacked it and the screen says so. The old app showed 327 kcal for a 690 kcal burrito because four ingredients had empty rows.
@@ -132,6 +162,7 @@ Built and tested in a sandbox, in desktop Chrome at phone size. Unproven until h
 4. The offline cache (`sw.js`) only runs over https, so the tests do not cover it.
 5. Search ranking for his own vocabulary. `STAPLES` in `logic.js` maps everyday words to the right database rows; extend it when he reports a food that is hard to find.
 6. Barcode reading uses Chrome's built-in `BarcodeDetector`, which Chrome on Android provides (through Google Play services) but desktop Linux Chromium does not: the tests play the reader. If his phone says it cannot read barcodes, typing the digits still works.
+7. The sheet sync was tested against the real `Code.gs` on fake Google services. That the phone's browser can call the Apps Script web app (text/plain POST, redirect followed) was never confirmed on the real deployment for the receipts app either. If **Sync now** says the sheet could not be reached, check the deployment is "Execute as: Me" and "Who has access: Anyone".
 
 ### Compared with other apps (benchmark, 2026-11-18)
 | | Cronometer | MyFitnessPal | MacroFactor | This app |
@@ -149,5 +180,5 @@ What the others have that this app still lacks: a large branded barcode database
 
 ### Ideas noted, not requested
 - Barcode lookup in Open Food Facts for unknown products (outside service: conflicts with independence unless he agrees to it).
-- Automatic background backup to a folder he picks.
+- Automatic background backup to a folder he picks (the sheet copy now covers most of this need).
 - Meal groups, and a weekly chart.

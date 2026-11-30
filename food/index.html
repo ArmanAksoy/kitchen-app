@@ -81,14 +81,15 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 <div class="sheetbg" id="sheetbg"><div class="sheet" id="sheet"></div></div>
 <div id="toast"></div>
 
-<script src="logic.js?v=1.3.2"></script>
+<script src="logic.js?v=1.4.0"></script>
 <script src="cnf.js"></script>
 <script>
 'use strict';
 /* ===================== Food log: storage and screen =====================
    All arithmetic and parsing is in logic.js (global F). The food database is cnf.js (global CNF).
-   Everything the user enters stays on this device, in IndexedDB. See README.md. */
-const VERSION = '1.3.2';
+   Everything the user enters stays on this device, in IndexedDB. See README.md.
+   Optional since 1.4.0: a copy goes to his Google Sheet when there is a connection (see "Google Sheet sync"). */
+const VERSION = '1.4.0';
 const $ = s => document.querySelector(s);
 const h = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { foods: [], recipes: [], log: [], kv: {}, date: F.ymd(new Date()), today: F.ymd(new Date()), view: 'today', index: [], cnf: new Map(), foodsTab: 'recipes' };
@@ -104,7 +105,8 @@ function dbOpen() {
   });
 }
 /* One transaction: every change in `ops` is saved, or none is. ops: [[store, 'put'|'delete'|'clear', value]] */
-function dbWrite(ops) {
+function dbWrite(ops, quiet) {
+  if (!quiet) scheduleSync();       /* every change reaches the sheet a few seconds later, when there is a connection */
   return new Promise((res, rej) => {
     const tx = db.transaction(STORES, 'readwrite');
     for (const [store, op, val] of ops) {
@@ -117,7 +119,7 @@ function dbWrite(ops) {
 function dbAll(store) {
   return new Promise((res, rej) => { const r = db.transaction(store).objectStore(store).getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 }
-async function kvSet(key, value) { S.kv[key] = value; await dbWrite([['kv', 'put', { key, value }]]); }
+async function kvSet(key, value, quiet) { S.kv[key] = value; await dbWrite([['kv', 'put', { key, value }]], quiet); }
 async function loadAll() {
   S.foods = await dbAll('foods'); S.recipes = await dbAll('recipes'); S.log = await dbAll('log');
   S.kv = {}; for (const r of await dbAll('kv')) S.kv[r.key] = r.value;
@@ -556,18 +558,26 @@ async function barcodeToFood(file) {
   openFoodForm(null, false, '', code);
   toast('New product. Photograph its Nutrition Facts table once; the barcode will find it after that.');
 }
-async function saveFood(existing) {
-  const name = $('#fname').value.trim(), serving = parseFloat($('#serv').value), vals = {};
-  for (const [k] of ALL_FIELDS) { const v = $('#v_' + k).value; if (v !== '') vals[k] = parseFloat(v); }
-  if (!name) return toast('Give it a name');
-  if (!(serving > 0)) return toast('Enter the serving size');
-  if (vals.kcal === undefined) return toast('Calories are needed at least');
+/* Shared by the form and the sheet inbox. Returns { food, same } or { error }. */
+function buildFood(d, existing) {
+  const name = String(d.name || '').trim(), serving = Number(d.serving);
+  if (!name) return { error: 'Give it a name' };
+  if (!(serving > 0)) return { error: 'Enter the serving size' };
+  if (d.vals.kcal === undefined) return { error: 'Calories are needed at least' };
   /* Same name as an existing food: update that one instead of creating a twin. */
-  const code = F.normCode($('#fcode').value);
+  const code = F.normCode(d.code);
   const same = existing || S.foods.find(x => F.norm(x.name) === F.norm(name)) || (code && S.foods.find(x => F.normCode(x.code) === code));
-  const pack = parseFloat($('#fpack').value);
-  const food = { id: same ? same.id : newId('u'), name, code, unit: $('#sunit').value, serving, servingLabel: $('#slabel').value.trim(), pack: pack > 0 ? pack : '', vals,
-    per100: F.servingToPer100(vals, serving), source: 'label', created: same ? same.created : Date.now() };
+  const pack = Number(d.pack);
+  const food = { id: same ? same.id : newId('u'), name, code, unit: d.unit === 'ml' ? 'ml' : 'g', serving, servingLabel: String(d.servingLabel || '').trim(), pack: pack > 0 ? pack : '', vals: d.vals,
+    per100: F.servingToPer100(d.vals, serving), source: 'label', created: same ? same.created : Date.now() };
+  return { food, same };
+}
+async function saveFood(existing) {
+  const vals = {};
+  for (const [k] of ALL_FIELDS) { const v = $('#v_' + k).value; if (v !== '') vals[k] = parseFloat(v); }
+  const b = buildFood({ name: $('#fname').value, serving: parseFloat($('#serv').value), unit: $('#sunit').value, servingLabel: $('#slabel').value, pack: parseFloat($('#fpack').value), code: $('#fcode').value, vals }, existing);
+  if (b.error) return toast(b.error);
+  const { food, same } = b, name = food.name;
   try {
     await dbWrite([['foods', 'put', food]]);
     S.foods = S.foods.filter(x => x.id !== food.id).concat([food]); rebuildIndex(); closeOver();
@@ -622,34 +632,51 @@ function drawRecipe() {
   if (R.id) $('#rdel').onclick = async () => { const id = R.id; try { await dbWrite([['recipes', 'delete', id]]); S.recipes = S.recipes.filter(x => x.id !== id); rebuildIndex(); R = null; closeOver(); render(); toast('Deleted. Past diary entries keep their numbers.'); } catch (e) { fail(e); } };
 }
 /* Block format: {"name":"...","batch_g":3617,"portion_g":390,"items":[{"code":2683,"g":1300},{"name":"my label food","g":460}]} */
-function pasteRecipe(text) {
-  let d; try { d = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch (e) { return toast('That block is not readable'); }
+/* A name from a chat or the sheet: an own recipe or food with exactly that name first, then the search. */
+function findRef(name) {
+  const n = F.norm(name);
+  const r = S.recipes.find(x => F.norm(x.name) === n); if (r) return { t: 'r', id: r.id };
+  const f = S.foods.find(x => F.norm(x.name) === n); if (f) return { t: 'u', id: f.id };
+  const hit = F.search(S.index, name, S.kv.uses || {}, 1)[0]; return hit ? hit.ref : null;
+}
+function recipeItems(d) {
   const items = [], missing = [];
   for (const it of d.items || []) {
     let ref = null;
     if (it.code && S.cnf.has(Number(it.code))) ref = { t: 'c', id: Number(it.code) };
-    else if (it.name) { const hit = F.search(S.index, it.name, S.kv.uses || {}, 1)[0]; if (hit) ref = hit.ref; }
+    else if (it.name) ref = findRef(it.name);
     const food = ref && resolve(ref);
     if (food && Number(it.g) > 0) items.push({ ref, name: food.name, unit: food.unit, amount: Number(it.g) }); else missing.push(it.name || it.code);
   }
+  return { items, missing };
+}
+function pasteRecipe(text) {
+  let d; try { d = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch (e) { return toast('That block is not readable'); }
+  const { items, missing } = recipeItems(d);
   if (missing.length) return toast('Nothing loaded. Not found: ' + missing.join(', '));      /* all or nothing */
   R.name = d.name || R.name; R.batch_g = d.batch_g || ''; R.portion_g = d.portion_g || ''; R.items = items; drawRecipe(); toast('Loaded ' + items.length + ' ingredients. Check, then Save.');
 }
-async function saveRecipe() {
-  const name = R.name.trim();
-  if (!name) return toast('Give the recipe a name');
-  if (!R.items.length) return toast('Add at least one ingredient');
+/* Shared by the recipe screen and the sheet inbox. d: { id, name, items, batch_g, portion_g }. Returns { rec } or { error }. */
+function buildRecipe(d) {
+  const name = String(d.name || '').trim();
+  if (!name) return { error: 'Give the recipe a name' };
+  if (!d.items.length) return { error: 'Add at least one ingredient' };
   const live = [];
-  for (const it of R.items) {
+  for (const it of d.items) {
     const f = resolve(it.ref);
-    if (!f) return toast('"' + it.name + '" no longer exists. Remove it or add it again.');   /* never save a recipe with a hole in it */
-    if (!(it.amount > 0)) return toast('"' + f.name + '" needs a weight above zero');
+    if (!f) return { error: '"' + it.name + '" no longer exists. Remove it or add it again.' };   /* never save a recipe with a hole in it */
+    if (!(it.amount > 0)) return { error: '"' + f.name + '" needs a weight above zero' };
+    if (it.ref.t === 'r' && it.ref.id === d.id) return { error: 'A recipe cannot contain itself' };
     live.push({ ref: it.ref, name: f.name, unit: f.unit, amount: it.amount, per100: f.per100 });
   }
-  const c = F.recipePer100(live, R.batch_g);
-  const same = R.id ? S.recipes.find(x => x.id === R.id) : S.recipes.find(x => F.norm(x.name) === F.norm(name));
-  const rec = { id: same ? same.id : newId('r'), name, items: live.map(({ per100, ...rest }) => rest), batch_g: Number(R.batch_g) > 0 ? Number(R.batch_g) : '',
-    portion_g: Number(R.portion_g) > 0 ? Number(R.portion_g) : '', weight: c.weight, per100: c.per100, created: same ? same.created : Date.now(), updated: Date.now() };
+  const c = F.recipePer100(live, d.batch_g);
+  const same = d.id ? S.recipes.find(x => x.id === d.id) : S.recipes.find(x => F.norm(x.name) === F.norm(name));
+  return { rec: { id: same ? same.id : newId('r'), name, items: live.map(({ per100, ...rest }) => rest), batch_g: Number(d.batch_g) > 0 ? Number(d.batch_g) : '',
+    portion_g: Number(d.portion_g) > 0 ? Number(d.portion_g) : '', weight: c.weight, per100: c.per100, created: same ? same.created : Date.now(), updated: Date.now() } };
+}
+async function saveRecipe() {
+  const b = buildRecipe(R); if (b.error) return toast(b.error);
+  const rec = b.rec;
   try {
     await dbWrite([['recipes', 'put', rec]]);
     S.recipes = S.recipes.filter(x => x.id !== rec.id).concat([rec]); rebuildIndex(); R = null; closeOver(); render();
@@ -665,12 +692,13 @@ function renderMore() {
     '<h2>Your data</h2><div class="card"><div>' + S.log.length + ' entries over ' + days + ' days, ' + S.recipes.length + ' recipes, ' + S.foods.length + ' packaged foods.</div>' +
     '<div class="small dim" style="margin:6px 0 12px">Kept on this phone since ' + (S.kv.firstOpen ? new Date(S.kv.firstOpen).toLocaleDateString('en-CA') : 'today') + '. ' + (S.persisted ? 'The browser has agreed not to clear it on its own.' : 'The browser has not promised to keep it: add the app to the home screen, and save a backup now and then.') + ' Last backup: ' + lastB + '.</div>' +
     '<button class="primary" id="xlsx" style="width:100%;margin-bottom:8px">Export a spreadsheet (.xlsx)</button><div class="grid2"><button id="backup">Save a backup file</button><button id="restore">Restore a backup</button></div>' +
-    '<input id="rfile" type="file" accept="application/json,.json" style="display:none"></div>' +
+    '<input id="rfile" type="file" accept="application/json,.json" style="display:none"></div>' + syncCard() +
     '<h2>Daily targets</h2><div class="card"><div class="small dim" style="margin-bottom:8px">General adult reference values to start with. Change any of them. Sodium and saturated fat are ceilings.</div><div class="grid2">' +
     F.NUTRIENTS.filter(n => n.target || n.max).map(n => '<div><label>' + n.name + ' (' + n.unit + (n.key === 'carbs' ? ', the rest' : '') + ')</label><input type="number" inputmode="decimal" step="any" data-target="' + n.key + '" value="' + (T[n.key].target || T[n.key].max) + '"' + (n.key === 'carbs' ? ' disabled style="opacity:.6"' : '') + '></div>').join('') + '</div>' +
     '<div class="small dim" id="split" style="margin-top:8px">' + ['protein', 'fat', 'carbs'].map(k => F.NUTRIENTS.find(x => x.key === k).name + ' ' + Math.round(T[k].target * (k === 'fat' ? 9 : 4) / T.kcal.target * 100) + '%').join(' · ') +
     ' of calories. Carbs fill what protein and fat leave. When you change calories, fat keeps its share and protein stays in grams.</div></div>' +
-    '<div class="small dim" style="text-align:center;margin:16px 0">Food log ' + VERSION + ' · food values: Canadian Nutrient File 2026, Health Canada · nothing leaves this phone</div>';
+    '<div class="small dim" style="text-align:center;margin:16px 0">Food log ' + VERSION + ' · food values: Canadian Nutrient File 2026, Health Canada · ' + (conn() ? 'a copy goes to your Google Sheet' : 'nothing leaves this phone') + '</div>';
+  bindSyncCard();
   document.querySelectorAll('[data-target]').forEach(inp => inp.onchange = async () => {
     const n = F.NUTRIENTS.find(x => x.key === inp.dataset.target), v = parseFloat(inp.value); if (!(v > 0)) return;
     const saved = Object.assign({}, S.kv.targets), before = targets();
@@ -692,9 +720,10 @@ function exportXlsx() {
   download('food-log-' + F.ymd(new Date()) + '.xlsx', new Blob([F.xlsx(sheets)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
 }
 async function saveBackup() {
-  const data = { app: 'kitchen-food-log', version: 1, exported: new Date().toISOString(), foods: S.foods, recipes: S.recipes, log: S.log, kv: S.kv };
+  const kv = Object.fromEntries(Object.entries(S.kv).filter(([k]) => !SYNC_KEYS.includes(k)));      /* the sheet token stays on the phone */
+  const data = { app: 'kitchen-food-log', version: 1, exported: new Date().toISOString(), foods: S.foods, recipes: S.recipes, log: S.log, kv };
   download('food-log-backup-' + F.ymd(new Date()) + '.json', new Blob([JSON.stringify(data)], { type: 'application/json' }));
-  try { await kvSet('lastBackup', Date.now()); render(); } catch (e) { fail(e); }
+  try { await kvSet('lastBackup', Date.now(), true); render(); } catch (e) { fail(e); }
 }
 async function restoreBackup(file) {
   try {
@@ -705,6 +734,7 @@ async function restoreBackup(file) {
     const ops = [], kv = d.kv || {};
     for (const s of ['foods', 'recipes', 'log']) for (const row of d[s]) ops.push([s, 'put', row]);
     for (const key of Object.keys(kv)) {
+      if (SYNC_KEYS.includes(key)) continue;
       let value = kv[key];
       if (key === 'favs') value = Array.from(new Set((S.kv.favs || []).concat(value || [])));
       else if (key === 'firstOpen' || key === 'lastBackup') value = key === 'firstOpen' ? Math.min(value, S.kv.firstOpen || value) : Math.max(value, S.kv.lastBackup || 0);
@@ -714,6 +744,170 @@ async function restoreBackup(file) {
     const before = S.log.length;
     await dbWrite(ops); await loadAll(); render(); toast('Restored. ' + (S.log.length - before) + ' entries added, ' + S.log.length + ' in total.');
   } catch (e) { toast('Not restored: ' + (e.message || e)); }
+}
+
+/* ===================== Google Sheet sync (since 1.4.0) =====================
+   Optional. Uses the Apps Script web app already set up for the receipts app (Code.gs at the repo root):
+   it reads, appends and removes rows by column name in his "Kitchen app" sheet. Nothing to redeploy.
+   - Food inbox: rows added by Claude (or by hand). Columns: id, kind (food | recipe | log | delete), data,
+     date, time. The app takes each row in, then deletes it. A row it cannot use is put back with an "error".
+   - Food diary, Food recipes, Food packaged: copies kept up to date by the app, one row per id.
+     Only rows that changed since the last sync are sent. Edits made by hand in these three tabs are overwritten.
+   The phone stays the source of truth and works offline; the sheet catches up when there is a connection. */
+const SYNC_KEYS = ['conn', 'sent', 'inboxDone', 'syncInfo'];          /* device-only: never in a backup file */
+const conn = () => (S.kv.conn && S.kv.conn.url && S.kv.conn.token) ? S.kv.conn : null;
+let syncTimer = null, syncing = null;
+function scheduleSync(ms) {
+  if (!db || !conn()) return;
+  clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(false), ms === undefined ? 4000 : ms);
+}
+/* One POST per call. text/plain keeps it a "simple" request: Apps Script cannot answer a CORS preflight. */
+async function api(action, payload, c) {
+  c = c || conn();
+  let res;
+  try {
+    res = await fetch(c.url, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({ token: c.token, action }, payload || {})) });
+  } catch (e) { throw new Error(navigator.onLine === false ? 'offline' : 'the sheet could not be reached'); }
+  let data; try { data = JSON.parse(await res.text()); } catch (e) { throw new Error('the web app address did not answer as expected (it must end with /exec)'); }
+  if (!data.ok) throw new Error(data.error || 'the sheet refused the change');
+  return data;
+}
+function syncNow(manual) {
+  if (syncing) return syncing;
+  if (!conn()) return Promise.resolve();
+  syncing = (async () => {
+    const info = { at: Date.now(), imported: 0, bad: 0, error: '' };
+    try {
+      const got = await takeInbox(); info.imported = got.done; info.bad = got.bad;
+      await pushTab(F.TABS.diary, S.log.map(F.diaryRow), 'diary');
+      await pushTab(F.TABS.recipes, S.recipes.map(F.recipeRow), 'recipes');
+      await pushTab(F.TABS.foods, S.foods.map(F.foodRow), 'foods');
+      if (got.done) { toast('Added ' + got.done + ' item' + (got.done > 1 ? 's' : '') + ' from the sheet'); redrawIfIdle(); }
+      else if (manual) toast('In sync with the sheet');
+    } catch (e) { info.error = e.message || String(e); if (manual) toast('Sync stopped: ' + info.error); }
+    try { await kvSet('syncInfo', info, true); } catch (e) { /* the status line is not worth an error */ }
+    if (S.view === 'more' && !$('#over').classList.contains('on')) renderMore();
+  })().finally(() => { syncing = null; });
+  return syncing;
+}
+function redrawIfIdle() { if (!$('#over').classList.contains('on') && !$('#sheetbg').classList.contains('on')) render(); }
+/* Removes first (changed or deleted rows), then one append per 400 rows. What reached the sheet is noted
+   as it goes, so a sync cut off halfway never writes the same row twice. */
+async function pushTab(tab, rows, key) {
+  const sent = Object.assign({}, (S.kv.sent || {})[key]), plan = F.syncPlan(rows, sent);
+  const save = () => kvSet('sent', Object.assign({}, S.kv.sent, { [key]: sent }), true);
+  try {
+    for (const id of plan.removes) { await api('remove', { tab, column: 'id', value: id }); delete sent[id]; }
+    for (let i = 0; i < plan.upserts.length; i += 400) {
+      const part = plan.upserts.slice(i, i + 400);
+      await api('append', { tab, rows: part });
+      for (const r of part) sent[r.id] = plan.next[r.id];
+    }
+  } finally { if (plan.removes.length || plan.upserts.length) await save(); }
+}
+/* Inbox rows are taken in one by one: a row that cannot be used does not stop the others. */
+async function takeInbox() {
+  const tab = F.TABS.inbox, out = { done: 0, bad: 0 };
+  const got = await api('read', { tab });
+  const all = F.tableRows(got.headers, got.rows), rows = all.filter(r => !r.error);
+  out.bad = all.length - rows.length;                                   /* rows already put back with an error wait for a fix */
+  const order = { food: 0, packaged: 0, recipe: 1, delete: 2, log: 3, diary: 3 };                  /* a log line may name a food added in the same batch */
+  rows.sort((a, b) => (order[(a.kind || '').toLowerCase()] ?? 9) - (order[(b.kind || '').toLowerCase()] ?? 9));
+  const done = new Set(S.kv.inboxDone || []);
+  for (const row of rows) {
+    if (!row.id) { out.bad++; continue; }
+    if (!done.has(row.id)) {
+      let err = '';
+      try { err = await inboxRow(row); } catch (e) { err = e.message || String(e); }
+      if (err) {
+        out.bad++;
+        await api('remove', { tab, column: 'id', value: row.id });
+        await api('append', { tab, rows: [Object.assign({}, row, { error: err })] });
+        continue;
+      }
+      out.done++; done.add(row.id);
+      await kvSet('inboxDone', Array.from(done).slice(-300), true);        /* taken in: never twice, even if the delete below fails */
+    }
+    await api('remove', { tab, column: 'id', value: row.id });
+  }
+  return out;
+}
+/* Returns '' when the row was saved, or what is wrong with it. */
+async function inboxRow(row) {
+  const kind = (row.kind || '').toLowerCase(), data = row.data || '';
+  if (kind === 'food' || kind === 'packaged') {
+    const r = F.parseLabel(data);
+    const b = buildFood({ name: r.name || row.name, serving: r.serving, unit: r.unit, servingLabel: r.servingLabel, pack: row.package, code: row.barcode, vals: r.vals });
+    if (b.error) return b.error + ' (read ' + r.found + ' values)';
+    await dbWrite([['foods', 'put', b.food]], true);
+    S.foods = S.foods.filter(x => x.id !== b.food.id).concat([b.food]); rebuildIndex(); return '';
+  }
+  if (kind === 'recipe') {
+    let d; try { d = JSON.parse(data.slice(data.indexOf('{'), data.lastIndexOf('}') + 1)); } catch (e) { return 'the recipe block is not readable JSON'; }
+    const { items, missing } = recipeItems(d);
+    if (missing.length) return 'not found: ' + missing.join(', ');
+    const b = buildRecipe({ id: null, name: d.name, items, batch_g: d.batch_g, portion_g: d.portion_g });
+    if (b.error) return b.error;
+    await dbWrite([['recipes', 'put', b.rec]], true);
+    S.recipes = S.recipes.filter(x => x.id !== b.rec.id).concat([b.rec]); rebuildIndex(); return '';
+  }
+  if (kind === 'log' || kind === 'diary') {
+    const q = F.parseInboxLog(data); if (!q) return 'write the line as "130 g banana", "2 eggs" or {"code":2683,"g":130}';
+    const ref = q.code ? (S.cnf.has(q.code) ? { t: 'c', id: q.code } : null) : findRef(q.query);
+    const food = ref && resolve(ref); if (!food) return 'no food matches "' + (q.query || q.code) + '"';
+    const a = F.amountFor(food, q.parsed, ref.t !== 'c'), ms = food.measures || [];
+    const amount = Math.round((a.mi >= 0 ? a.qty * ms[a.mi][1] : a.qty) * 10) / 10;
+    if (!(amount > 0)) return 'the amount is zero';
+    /* A cell the sheet turned into a date or a time comes back as 2026-11-29T00:00:00 or 1899-12-30T19:30:00. */
+    const dm = String(row.date || '').match(/^(\d{4}-\d{2}-\d{2})/), tm = String(row.time || '').match(/(?:^|T)(\d{1,2}):(\d{2})/);
+    const date = dm && !dm[1].startsWith('1899') ? dm[1] : F.ymd(new Date());
+    const now = new Date(), time = tm ? tm[1].padStart(2, '0') + ':' + tm[2] : String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    const e = { id: newId('e'), date, time, ref, name: food.name, amount, unit: food.unit, qty: a.mi >= 0 ? a.qty : amount, measure: a.mi >= 0 ? ms[a.mi][0] : null,
+      source: food.source, via: 'sheet', nut: F.scale(food.per100, amount) };
+    if (e.nut.kcal > 2500) return 'that is ' + Math.round(e.nut.kcal) + ' kcal in one line: check the amount';
+    await dbWrite([['log', 'put', e]], true); S.log.push(e); return '';
+  }
+  if (kind === 'delete') {
+    const id = data.trim(), store = { e: 'log', u: 'foods', r: 'recipes' }[id[0]];
+    if (!store) return 'data must be an id from the Food diary, Food recipes or Food packaged tab';
+    await dbWrite([[store, 'delete', id]], true);
+    S[store] = S[store].filter(x => x.id !== id); rebuildIndex(); return '';
+  }
+  return 'kind must be food, recipe, log or delete';
+}
+async function connect(text) {
+  const c = F.parseConnection(text);
+  if (!c) return toast('Paste the link copied from the receipts app, or the web app address and the token');
+  try {
+    const p = await api('ping', null, c);
+    await kvSet('conn', { url: c.url, token: c.token, sheetUrl: p.sheetUrl || '', sheetName: p.sheetName || '' }, true);
+    await kvSet('sent', {}, true);                   /* a new connection starts from scratch: everything is sent once */
+    toast('Connected to "' + (p.sheetName || 'the sheet') + '". Sending your data...');
+    renderMore(); await syncNow(false);
+  } catch (e) { toast('Not connected: ' + e.message); }
+}
+/* The receipts app at the root of the same site keeps its connection in this browser's localStorage. */
+function receiptsConnection() {
+  try { const url = localStorage.getItem('kitchen.url'), token = localStorage.getItem('kitchen.token'); return url && token ? url + ' ' + token : ''; } catch (e) { return ''; }
+}
+function syncCard() {
+  const c = conn(), i = S.kv.syncInfo || {};
+  if (!c) return '<h2>Google Sheet</h2><div class="card"><div class="small dim" style="margin-bottom:8px">Optional. Keeps a copy of your diary, recipes and foods in your Kitchen app sheet, and takes in what is added to its Food inbox tab. Everything keeps working offline.</div>' +
+    '<label>Paste the link from the receipts app (Settings &gt; Copy link), or the web app address and the token</label><textarea id="connText" rows="3"></textarea>' +
+    '<button class="primary" id="connGo" style="width:100%;margin-top:8px">Connect</button></div>';
+  const when = i.at ? new Date(i.at).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'not yet';
+  return '<h2>Google Sheet</h2><div class="card"><div>Connected to <b>' + h(c.sheetName || 'your sheet') + '</b>.</div>' +
+    '<div class="small dim" id="syncLine" style="margin:6px 0 10px">Last sync: ' + h(when) + (i.error ? ' · <span style="color:var(--warn)">Stopped: ' + h(i.error) + '</span>' : '') +
+    (i.bad ? ' · ' + i.bad + ' inbox row' + (i.bad > 1 ? 's' : '') + ' could not be used (see the error column)' : '') + '</div>' +
+    '<div class="grid2"><button id="syncGo">Sync now</button>' + (c.sheetUrl ? '<button id="sheetGo">Open the sheet</button>' : '<span></span>') + '</div>' +
+    '<button class="link" id="connOff" style="margin-top:6px">Disconnect</button></div>';
+}
+function bindSyncCard() {
+  if ($('#connGo')) { if (!$('#connText').value) $('#connText').value = receiptsConnection(); $('#connGo').onclick = () => connect($('#connText').value); }
+  if ($('#syncGo')) $('#syncGo').onclick = () => syncNow(true);
+  if ($('#sheetGo')) $('#sheetGo').onclick = () => window.open(conn().sheetUrl, '_blank');
+  if ($('#connOff')) $('#connOff').onclick = async () => { await kvSet('conn', null, true); renderMore(); toast('Disconnected. The sheet keeps what it has.'); };
 }
 
 /* ===================== start ===================== */
@@ -727,19 +921,22 @@ function checkDay() {
   S.today = t;
   if (!$('#over').classList.contains('on') && !$('#sheetbg').classList.contains('on')) render();
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkDay(); scheduleSync(500); } });
+window.addEventListener('online', () => scheduleSync(500));
+setInterval(() => { if (!document.hidden) scheduleSync(0); }, 10 * 60000);
 setInterval(checkDay, 60000);
 (async function start() {
   try {
     for (const f of CNF.foods) S.cnf.set(f[0], f);
     S.cnfIndex = CNF.foods.map(f => F.indexItem({ ref: { t: 'c', id: f[0] }, name: f[1], alt: f[2], group: f[3] }));
     db = await dbOpen(); await loadAll();
-    if (!S.kv.firstOpen) await kvSet('firstOpen', Date.now());
+    if (!S.kv.firstOpen) await kvSet('firstOpen', Date.now(), true);
     S.persisted = !!(navigator.storage && navigator.storage.persist && await navigator.storage.persist());
     render(); openFromLink(); window.addEventListener('hashchange', openFromLink);
     if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
     const since = Date.now() - (S.kv.lastBackup || S.kv.firstOpen);
-    if (S.log.length > 20 && since > 14 * 864e5) toast('No backup in two weeks. More > Save a backup file.');
+    if (S.log.length > 20 && since > 14 * 864e5 && !conn()) toast('No backup in two weeks. More > Save a backup file.');
+    scheduleSync(1500);
   } catch (e) { $('#main').innerHTML = '<div class="note">The app could not open its storage on this phone (' + h(e && e.message || e) + '). Private browsing blocks it: open the page in a normal Chrome tab.</div>'; }
 })();
 </script>
