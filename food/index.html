@@ -81,15 +81,16 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 <div class="sheetbg" id="sheetbg"><div class="sheet" id="sheet"></div></div>
 <div id="toast"></div>
 
-<script src="logic.js?v=1.4.0"></script>
+<script src="logic.js?v=1.5.0"></script>
 <script src="cnf.js"></script>
 <script>
 'use strict';
 /* ===================== Food log: storage and screen =====================
    All arithmetic and parsing is in logic.js (global F). The food database is cnf.js (global CNF).
    Everything the user enters stays on this device, in IndexedDB. See README.md.
-   Optional since 1.4.0: a copy goes to his Google Sheet when there is a connection (see "Google Sheet sync"). */
-const VERSION = '1.4.0';
+   Optional since 1.4.0: a copy goes to his Google Sheet when there is a connection (see "Google Sheet sync").
+   Since 1.5.0 the Food diary tab syncs both ways: rows added, edited or deleted there change the phone. */
+const VERSION = '1.5.0';
 const $ = s => document.querySelector(s);
 const h = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { foods: [], recipes: [], log: [], kv: {}, date: F.ymd(new Date()), today: F.ymd(new Date()), view: 'today', index: [], cnf: new Map(), foodsTab: 'recipes' };
@@ -751,10 +752,11 @@ async function restoreBackup(file) {
    it reads, appends and removes rows by column name in his "Kitchen app" sheet. Nothing to redeploy.
    - Food inbox: rows added by Claude (or by hand). Columns: id, kind (food | recipe | log | delete), data,
      date, time. The app takes each row in, then deletes it. A row it cannot use is put back with an "error".
-   - Food diary, Food recipes, Food packaged: copies kept up to date by the app, one row per id.
-     Only rows that changed since the last sync are sent. Edits made by hand in these three tabs are overwritten.
-   The phone stays the source of truth and works offline; the sheet catches up when there is a connection. */
-const SYNC_KEYS = ['conn', 'sent', 'inboxDone', 'syncInfo'];          /* device-only: never in a backup file */
+   - Food diary (both ways since 1.5.0): read first. Rows added there become entries, rows edited change them,
+     rows deleted remove them; the sheet wins when both sides changed (see pullDiary). Then the app writes its own changes.
+   - Food recipes, Food packaged: copies kept up to date by the app, one row per id. Edits made there are overwritten.
+   Only rows that changed since the last sync are sent. Works offline; the sheet catches up when there is a connection. */
+const SYNC_KEYS = ['conn', 'sent', 'diarySeen', 'inboxDone', 'syncInfo'];          /* device-only: never in a backup file */
 const conn = () => (S.kv.conn && S.kv.conn.url && S.kv.conn.token) ? S.kv.conn : null;
 let syncTimer = null, syncing = null;
 function scheduleSync(ms) {
@@ -777,13 +779,17 @@ function syncNow(manual) {
   if (syncing) return syncing;
   if (!conn()) return Promise.resolve();
   syncing = (async () => {
-    const info = { at: Date.now(), imported: 0, bad: 0, error: '' };
+    const info = { at: Date.now(), imported: 0, bad: 0, diaryBad: 0, held: 0, error: '' };
     try {
+      const d = await pullDiary(); info.diaryBad = d.bad; info.held = d.held;
       const got = await takeInbox(); info.imported = got.done; info.bad = got.bad;
       await pushTab(F.TABS.diary, S.log.map(F.diaryRow), 'diary');
       await pushTab(F.TABS.recipes, S.recipes.map(F.recipeRow), 'recipes');
       await pushTab(F.TABS.foods, S.foods.map(F.foodRow), 'foods');
-      if (got.done) { toast('Added ' + got.done + ' item' + (got.done > 1 ? 's' : '') + ' from the sheet'); redrawIfIdle(); }
+      const said = [], pl = (n, w) => n + ' ' + w;
+      if (d.added) said.push(pl(d.added, 'added')); if (d.changed) said.push(pl(d.changed, 'changed')); if (d.removed) said.push(pl(d.removed, 'removed'));
+      if (got.done) said.push(pl(got.done, 'inbox row' + (got.done > 1 ? 's' : '') + ' taken in'));
+      if (said.length) { toast('From the sheet: ' + said.join(', ')); redrawIfIdle(); }
       else if (manual) toast('In sync with the sheet');
     } catch (e) { info.error = e.message || String(e); if (manual) toast('Sync stopped: ' + info.error); }
     try { await kvSet('syncInfo', info, true); } catch (e) { /* the status line is not worth an error */ }
@@ -796,15 +802,102 @@ function redrawIfIdle() { if (!$('#over').classList.contains('on') && !$('#sheet
    as it goes, so a sync cut off halfway never writes the same row twice. */
 async function pushTab(tab, rows, key) {
   const sent = Object.assign({}, (S.kv.sent || {})[key]), plan = F.syncPlan(rows, sent);
-  const save = () => kvSet('sent', Object.assign({}, S.kv.sent, { [key]: sent }), true);
+  const seen = key === 'diary' ? Object.assign({}, S.kv.diarySeen) : null;     /* the diary tab is read back: note what was written */
+  const save = async () => { await kvSet('sent', Object.assign({}, S.kv.sent, { [key]: sent }), true); if (seen) await kvSet('diarySeen', seen, true); };
   try {
-    for (const id of plan.removes) { await api('remove', { tab, column: 'id', value: id }); delete sent[id]; }
+    for (const id of plan.removes) { await api('remove', { tab, column: 'id', value: id }); delete sent[id]; if (seen) delete seen[id]; }
     for (let i = 0; i < plan.upserts.length; i += 400) {
       const part = plan.upserts.slice(i, i + 400);
       await api('append', { tab, rows: part });
-      for (const r of part) sent[r.id] = plan.next[r.id];
+      for (const r of part) { sent[r.id] = plan.next[r.id]; if (seen) seen[r.id] = F.diaryKey(r); }
     }
   } finally { if (plan.removes.length || plan.upserts.length) await save(); }
+}
+/* Food diary tab, sheet to app (since 1.5.0). Read before anything is written, so what Claude or Arman
+   did in the tab is never overwritten. Matched by id; the sheet wins when both sides changed (F.diaryPull).
+   A row that cannot be used is put back with an "error" and waits until the error is cleared.
+   Safety: a missing tab, or more than 25 deletions at once, deletes nothing on the phone; the rows are written back. */
+const MAX_SHEET_DELETES = 25;
+async function pullDiary() {
+  const tab = F.TABS.diary, out = { added: 0, changed: 0, removed: 0, bad: 0, held: 0 };
+  const got = await api('read', { tab });
+  const sent = Object.assign({}, (S.kv.sent || {}).diary), seen = Object.assign({}, S.kv.diarySeen);
+  const save = async () => { await kvSet('sent', Object.assign({}, S.kv.sent, { diary: sent }), true); await kvSet('diarySeen', seen, true); };
+  if (!(got.headers || []).some(x => String(x).trim().toLowerCase() === 'id')) {
+    if (Object.keys(sent).length) { for (const k of Object.keys(sent)) { delete sent[k]; delete seen[k]; } await save(); }   /* tab gone or renamed: write it all again */
+    return out;
+  }
+  const plan = F.diaryPull(F.tableRows(got.headers, got.rows), S.log, sent, seen);
+  out.bad = plan.waiting + plan.noId;
+  try {
+    for (const id of plan.rewrite) sent[id] = 'sheet';                  /* written again by the push below, replacing every copy */
+    if (plan.deletes.length > MAX_SHEET_DELETES) {
+      out.held = plan.deletes.length;
+      for (const id of plan.deletes) { delete sent[id]; delete seen[id]; }
+    } else if (plan.deletes.length) {
+      const gone = new Set(plan.deletes);
+      await dbWrite(plan.deletes.map(id => ['log', 'delete', id]), true);
+      S.log = S.log.filter(e => !gone.has(e.id)); out.removed = gone.size;
+      for (const id of gone) { delete sent[id]; delete seen[id]; }
+    }
+    for (const x of plan.adds.map(r => ({ row: r, entry: null })).concat(plan.edits)) {
+      let err = '';
+      try { err = await diaryFromSheet(x.row, x.entry); } catch (e) { err = e.message || String(e); }
+      const id = String(x.row.id).trim();
+      if (err) {
+        out.bad++;
+        await api('remove', { tab, column: 'id', value: id });
+        await api('append', { tab, rows: [Object.assign({}, x.row, { error: err })] });
+        continue;
+      }
+      sent[id] = 'sheet';                                               /* the push rewrites the row with its values filled in */
+      if (x.entry) out.changed++; else out.added++;
+    }
+  } finally { await save(); }
+  return out;
+}
+const clock = () => { const n = new Date(); return String(n.getHours()).padStart(2, '0') + ':' + String(n.getMinutes()).padStart(2, '0'); };
+/* A Food diary row to a diary entry. entry: the one on the phone with the same id, or null for a new row.
+   Only date, time, food, amount and unit are read. Returns '' when saved, or what is wrong. */
+async function diaryFromSheet(row, entry) {
+  const id = String(row.id).trim(), food = String(row.food || '').trim();
+  const date = row.date ? F.sheetDate(row.date) : (entry ? entry.date : F.ymd(new Date()));
+  if (!date) return 'write the date as YYYY-MM-DD';
+  const time = row.time ? F.sheetTime(row.time) : (entry ? '' : clock());
+  if (row.time && !time) return 'write the time as HH:MM';
+  const amount = row.amount === '' ? NaN : F.num(row.amount), unit = String(row.unit || '').trim().toLowerCase();
+  if (unit && unit !== 'g' && unit !== 'ml') return 'unit must be g or ml';
+  if (!food) return 'the food column is empty';
+  let e;
+  if (entry && F.norm(food) === F.norm(entry.name) && (!unit || unit === entry.unit)) {
+    /* Same food: the line keeps the values it was logged with, rescaled to the new amount (as on the phone). */
+    if (!(amount > 0)) return 'amount must be a number above zero';
+    e = Object.assign({}, entry, { date, time });
+    if (Math.round(amount * 10) !== Math.round(entry.amount * 10)) {
+      const r = amount / entry.amount;
+      Object.assign(e, { amount, qty: entry.measure ? entry.qty * r : amount, nut: F.scale(entry.nut, r * 100) });
+    }
+  } else {
+    /* A new line, or another food: looked up like an inbox line. Without an amount, the food can be "2 eggs". */
+    const q = amount > 0 ? { code: null, query: food, parsed: { amount, unit: unit || 'g' } } : F.parseInboxLog(food);
+    if (!q) return 'put the amount in grams in the amount column, or write the food as "2 eggs"';
+    const sameFood = entry && F.norm(food) === F.norm(entry.name) ? entry.ref : null;
+    const b = entryFor(q, sameFood); if (b.error) return b.error;
+    e = Object.assign(b.entry, { id, date, time, via: 'sheet' });
+  }
+  if (e.nut.kcal > 2500) return 'that is ' + Math.round(e.nut.kcal) + ' kcal in one line: check the amount';
+  await dbWrite([['log', 'put', e]], true);
+  S.log = S.log.filter(x => x.id !== e.id).concat([e]); return '';
+}
+/* q from F.parseInboxLog. ref: use this food instead of looking the name up. Returns { entry } (no id, date or time) or { error }. */
+function entryFor(q, ref) {
+  ref = ref || (q.code ? (S.cnf.has(q.code) ? { t: 'c', id: q.code } : null) : findRef(q.query));
+  const food = ref && resolve(ref); if (!food) return { error: 'no food matches "' + (q.query || q.code) + '"' };
+  const a = F.amountFor(food, q.parsed, ref.t !== 'c'), ms = food.measures || [];
+  const amount = Math.round((a.mi >= 0 ? a.qty * ms[a.mi][1] : a.qty) * 10) / 10;
+  if (!(amount > 0)) return { error: 'the amount is zero' };
+  return { entry: { ref, name: food.name, amount, unit: food.unit, qty: a.mi >= 0 ? a.qty : amount, measure: a.mi >= 0 ? ms[a.mi][0] : null,
+    source: food.source, nut: F.scale(food.per100, amount) } };
 }
 /* Inbox rows are taken in one by one: a row that cannot be used does not stop the others. */
 async function takeInbox() {
@@ -854,22 +947,13 @@ async function inboxRow(row) {
   }
   if (kind === 'log' || kind === 'diary') {
     const q = F.parseInboxLog(data); if (!q) return 'write the line as "130 g banana", "2 eggs" or {"code":2683,"g":130}';
-    const ref = q.code ? (S.cnf.has(q.code) ? { t: 'c', id: q.code } : null) : findRef(q.query);
-    const food = ref && resolve(ref); if (!food) return 'no food matches "' + (q.query || q.code) + '"';
-    const a = F.amountFor(food, q.parsed, ref.t !== 'c'), ms = food.measures || [];
-    const amount = Math.round((a.mi >= 0 ? a.qty * ms[a.mi][1] : a.qty) * 10) / 10;
-    if (!(amount > 0)) return 'the amount is zero';
-    /* A cell the sheet turned into a date or a time comes back as 2026-11-29T00:00:00 or 1899-12-30T19:30:00. */
-    const dm = String(row.date || '').match(/^(\d{4}-\d{2}-\d{2})/), tm = String(row.time || '').match(/(?:^|T)(\d{1,2}):(\d{2})/);
-    const date = dm && !dm[1].startsWith('1899') ? dm[1] : F.ymd(new Date());
-    const now = new Date(), time = tm ? tm[1].padStart(2, '0') + ':' + tm[2] : String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
-    const e = { id: newId('e'), date, time, ref, name: food.name, amount, unit: food.unit, qty: a.mi >= 0 ? a.qty : amount, measure: a.mi >= 0 ? ms[a.mi][0] : null,
-      source: food.source, via: 'sheet', nut: F.scale(food.per100, amount) };
+    const b = entryFor(q); if (b.error) return b.error;
+    const e = Object.assign({ id: newId('e'), date: F.sheetDate(row.date) || F.ymd(new Date()), time: F.sheetTime(row.time) || clock() }, b.entry, { via: 'sheet' });
     if (e.nut.kcal > 2500) return 'that is ' + Math.round(e.nut.kcal) + ' kcal in one line: check the amount';
     await dbWrite([['log', 'put', e]], true); S.log.push(e); return '';
   }
   if (kind === 'delete') {
-    const id = data.trim(), store = { e: 'log', u: 'foods', r: 'recipes' }[id[0]];
+    const id = data.trim(), store = S.log.some(x => x.id === id) ? 'log' : { e: 'log', u: 'foods', r: 'recipes' }[id[0]];      /* diary rows added in the sheet keep their own id */
     if (!store) return 'data must be an id from the Food diary, Food recipes or Food packaged tab';
     await dbWrite([[store, 'delete', id]], true);
     S[store] = S[store].filter(x => x.id !== id); rebuildIndex(); return '';
@@ -882,7 +966,7 @@ async function connect(text) {
   try {
     const p = await api('ping', null, c);
     await kvSet('conn', { url: c.url, token: c.token, sheetUrl: p.sheetUrl || '', sheetName: p.sheetName || '' }, true);
-    await kvSet('sent', {}, true);                   /* a new connection starts from scratch: everything is sent once */
+    await kvSet('sent', {}, true); await kvSet('diarySeen', {}, true);     /* a new connection starts from scratch: everything is sent once */
     toast('Connected to "' + (p.sheetName || 'the sheet') + '". Sending your data...');
     renderMore(); await syncNow(false);
   } catch (e) { toast('Not connected: ' + e.message); }
@@ -893,13 +977,15 @@ function receiptsConnection() {
 }
 function syncCard() {
   const c = conn(), i = S.kv.syncInfo || {};
-  if (!c) return '<h2>Google Sheet</h2><div class="card"><div class="small dim" style="margin-bottom:8px">Optional. Keeps a copy of your diary, recipes and foods in your Kitchen app sheet, and takes in what is added to its Food inbox tab. Everything keeps working offline.</div>' +
+  if (!c) return '<h2>Google Sheet</h2><div class="card"><div class="small dim" style="margin-bottom:8px">Optional. Keeps a copy of your diary, recipes and foods in your Kitchen app sheet. What is added, changed or deleted in its Food diary tab comes back to the phone, and so does what is added to its Food inbox tab. Everything keeps working offline.</div>' +
     '<label>Paste the link from the receipts app (Settings &gt; Copy link), or the web app address and the token</label><textarea id="connText" rows="3"></textarea>' +
     '<button class="primary" id="connGo" style="width:100%;margin-top:8px">Connect</button></div>';
   const when = i.at ? new Date(i.at).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'not yet';
   return '<h2>Google Sheet</h2><div class="card"><div>Connected to <b>' + h(c.sheetName || 'your sheet') + '</b>.</div>' +
     '<div class="small dim" id="syncLine" style="margin:6px 0 10px">Last sync: ' + h(when) + (i.error ? ' · <span style="color:var(--warn)">Stopped: ' + h(i.error) + '</span>' : '') +
-    (i.bad ? ' · ' + i.bad + ' inbox row' + (i.bad > 1 ? 's' : '') + ' could not be used (see the error column)' : '') + '</div>' +
+    (i.bad ? ' · ' + i.bad + ' inbox row' + (i.bad > 1 ? 's' : '') + ' could not be used (see the error column)' : '') +
+    (i.diaryBad ? ' · ' + i.diaryBad + ' Food diary row' + (i.diaryBad > 1 ? 's' : '') + ' could not be used (see the error column; a row needs an id)' : '') +
+    (i.held ? ' · <span style="color:var(--warn)">' + i.held + ' rows were missing from Food diary. More than ' + MAX_SHEET_DELETES + ' at once looks like a mistake, so nothing was deleted on the phone and they were written back</span>' : '') + '</div>' +
     '<div class="grid2"><button id="syncGo">Sync now</button>' + (c.sheetUrl ? '<button id="sheetGo">Open the sheet</button>' : '<span></span>') + '</div>' +
     '<button class="link" id="connOff" style="margin-top:6px">Disconnect</button></div>';
 }

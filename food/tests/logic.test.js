@@ -200,5 +200,34 @@ t('sheet sync: rows, change detection, connection, inbox lines', () => {
   const r = F.recipeRow({ id: 'r1', name: 'Chili', portion_g: 400, weight: 4000, per100: F.scale({ kcal: 100, protein: 8 }, 100), items: [{ name: 'Beans', amount: 1000, unit: 'g' }] });
   assert.strictEqual(r.portions, 10); assert.strictEqual(r.kcal_per_portion, 400); assert.strictEqual(r.ingredients, 'Beans 1000 g');
 });
+t('Food diary tab read back: added, edited, deleted, and the sheet wins', () => {
+  const mk = (id, amount, extra) => Object.assign({ id, date: '2026-12-01', time: '12:30', name: 'Banana, raw', amount, unit: 'g', qty: amount, measure: null, source: 'database', nut: F.scale({ kcal: 89 }, amount) }, extra);
+  const a = mk('e1', 130), b = mk('e2', 100), c = mk('e3', 50);
+  const rows = [a, b, c].map(F.diaryRow), sent = {}, seen = {};
+  for (const r of rows) { sent[r.id] = F.rowHash(r); seen[r.id] = F.diaryKey(r); }
+  const sheet = rows.map(r => F.tableRows(Object.keys(r), [Object.values(r)])[0]);              // read back as text, like the backend
+  let p = F.diaryPull(sheet, [a, b, c], sent, seen);
+  assert.deepStrictEqual([p.adds, p.edits, p.deletes, p.rewrite], [[], [], [], []]);            // nothing changed: nothing to do
+  // the sheet turned the date and time cells into dates: still the same row
+  assert.strictEqual(F.diaryKey(Object.assign({}, sheet[0], { date: '2026-12-01T00:00:00', time: '1899-12-30T12:30:00' })), seen.e1);
+  const edited = Object.assign({}, sheet[0], { amount: '150' }), added = { id: 'claude-1', date: '2026-12-02', food: 'banana', amount: '120', unit: 'g' };
+  p = F.diaryPull([edited, sheet[1], added], [a, b, c], sent, seen);
+  assert.deepStrictEqual(p.edits.map(x => x.entry.id), ['e1']); assert.deepStrictEqual(p.adds.map(r => r.id), ['claude-1']); assert.deepStrictEqual(p.deletes, ['e3']);
+  // edited on the phone only: the app's version is pushed, nothing comes back
+  p = F.diaryPull(sheet, [Object.assign({}, a, { amount: 200 }), b, c], sent, seen); assert.deepStrictEqual(p.edits, []);
+  // edited on both sides: the sheet wins
+  p = F.diaryPull([edited, sheet[1], sheet[2]], [Object.assign({}, a, { amount: 200 }), b, c], sent, seen); assert.deepStrictEqual(p.edits.map(x => x.entry.id), ['e1']);
+  // deleted on the phone, untouched on the sheet: left for the push to remove, not brought back
+  p = F.diaryPull(sheet, [b, c], sent, seen); assert.deepStrictEqual([p.adds, p.deletes], [[], []]);
+  // a row added on the phone and not sent yet is not a sheet deletion
+  p = F.diaryPull(sheet, [a, b, c, mk('e4', 10)], sent, seen); assert.deepStrictEqual(p.deletes, []);
+  // rows waiting with an error still count as present; a row without an id cannot be matched; duplicates are rewritten
+  p = F.diaryPull([Object.assign({}, sheet[0], { error: 'x' }), sheet[1], sheet[2], sheet[2], { food: 'egg', amount: '50' }], [a, b, c], sent, seen);
+  assert.deepStrictEqual([p.deletes, p.waiting, p.noId, p.rewrite], [[], 1, 1, ['e3']]);
+  // before 1.5.0 nothing noted the written keys: an app row unchanged since it was sent means the sheet changed it
+  p = F.diaryPull([edited, sheet[1], sheet[2]], [a, b, c], sent, {}); assert.deepStrictEqual(p.edits.map(x => x.entry.id), ['e1']);
+  p = F.diaryPull(sheet, [Object.assign({}, a, { amount: 200 }), b, c], sent, {}); assert.deepStrictEqual(p.edits, []);
+  assert.strictEqual(F.sheetTime('7h05'), '07:05'); assert.strictEqual(F.sheetDate('1899-12-30T07:05:00'), ''); assert.strictEqual(F.sheetDate('hier'), '');
+});
 console.log(n + ' logic tests passed');
 for (const q of (process.env.SHOW || '').split(';').filter(Boolean)) console.log(q, '->', top(q));

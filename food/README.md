@@ -6,7 +6,7 @@ A phone app that records what Arman eats, with calories, macros, vitamins and mi
 
 There is no account and no AI service. The food database, the label reader and all the data sit on the phone. Once the app has been opened one time with a connection, it works offline.
 
-Optional since 1.4.0: the app keeps a copy in his Google Sheet ("Kitchen app") and takes in what is added to its Food inbox tab, so Claude can add foods, recipes and meals there directly. It goes through the Apps Script web app already set up for the receipts app at the root of the repo; that is the only thing the two apps share. Without a connection, nothing leaves the phone.
+Optional since 1.4.0: the app keeps a copy in his Google Sheet ("Kitchen app") and takes in what is added to its Food inbox tab, so Claude can add foods, recipes and meals there directly. Since 1.5.0 the Food diary tab syncs both ways: what is added, changed or deleted there comes back to the phone. It goes through the Apps Script web app already set up for the receipts app at the root of the repo; that is the only thing the two apps share. Without a connection, nothing leaves the phone.
 
 ## For Arman
 
@@ -56,8 +56,9 @@ Connect once:
 After that it runs by itself whenever the phone is online: when the app opens, a few seconds after every change, and every 10 minutes while it is open. Offline it simply waits. The card shows the last sync, and **Sync now** forces one.
 
 What appears in the sheet:
-- **Food diary**, **Food recipes**, **Food packaged**: copies of what is on the phone, one row per item. Do not edit these by hand: the app overwrites them. To change something, change it in the app or use the inbox.
-- **Food inbox**: where Claude (or you) adds things. The app takes each row in and deletes it. A row it cannot use stays, with the reason in an `error` column; fix it and clear `error`, or delete the row.
+- **Food diary** (both ways since 1.5.0): one row per thing eaten. Claude (or you) can add a row, change one, or delete one, and the phone follows on the next sync (when the app opens, or **More > Sync now**). Only five columns count: `date`, `time`, `food`, `amount`, `unit`. The app fills in the rest (nutrients and so on) a moment later. If the phone and the sheet both changed the same line, the sheet wins. A row the app cannot use stays, with the reason in an `error` column: fix it and clear `error`.
+- **Food recipes**, **Food packaged**: copies of what is on the phone. Do not edit these by hand: the app overwrites them. To change a recipe or a food, use the app or the inbox.
+- **Food inbox**: still works as before (Claude can use either). Use it for foods and recipes, and for meals if you prefer. The app takes each row in and deletes it. A row it cannot use stays, with the reason in an `error` column; fix it and clear `error`, or delete the row.
 
 ### Spreadsheet and backup (More screen)
 - **Export a spreadsheet** makes one .xlsx file with four tabs: every entry, totals per day, recipes, packaged foods. It opens in Excel or Google Sheets.
@@ -75,6 +76,7 @@ Read this before changing anything, together with `../CLAUDE.md` for who the own
 - He does not fill databases. The food database ships with the app.
 - The Google Drive route of the old app (files dropped in a folder, a trigger every 5 minutes) was slow and tiresome. Export is a file, on demand.
 - November 30, 2026: he asked for the app to sync with a Google Sheet when it can, so that Claude can enter things directly instead of him going through the app each time. Both ways, same sheet and backend as the receipts app. The phone stays the source of truth and works offline.
+- December 17, 2026 (1.5.0): the Food diary tab syncs both ways, so Claude can log food straight into it. Rows added there become entries, edited rows change them, deleted rows are removed from the phone. Matched by `id`; the sheet wins when both sides differ. The Food inbox stays as it was.
 
 ### Files
 | Path | Role |
@@ -96,7 +98,17 @@ Read this before changing anything, together with `../CLAUDE.md` for who the own
 A ref is `{t, id}`: `c` = database food code, `u` = packaged food, `r` = recipe.
 
 ### Google Sheet sync (since 1.4.0)
-Transport: the receipts backend (`Code.gs` at the repo root), actions `ping`, `read`, `append`, `remove`. No change to `Code.gs` was needed, so nothing to redeploy. Calls are text/plain POSTs (no CORS preflight). The connection (`url`, `token`, `sheetUrl`) is kept in `kv.conn`; `kv.sent` holds a fingerprint per row already in each copy tab, `kv.inboxDone` the inbox ids already taken in, `kv.syncInfo` the last result. Those four keys never go into a backup file, and a restore ignores them.
+Transport: the receipts backend (`Code.gs` at the repo root), actions `ping`, `read`, `append`, `remove`. No change to `Code.gs` was needed, so nothing to redeploy. Calls are text/plain POSTs (no CORS preflight). The connection (`url`, `token`, `sheetUrl`) is kept in `kv.conn`; `kv.sent` holds a fingerprint per row already in each copy tab, `kv.diarySeen` the editable columns of each Food diary row as the app last wrote them (`F.diaryKey`, since 1.5.0), `kv.inboxDone` the inbox ids already taken in, `kv.syncInfo` the last result. Those five keys never go into a backup file, and a restore ignores them.
+
+Order of one sync: read Food diary (sheet to app), take in Food inbox, then write Food diary, Food recipes, Food packaged (app to sheet).
+
+**Food diary, sheet to app** (since 1.5.0). `pullDiary` in `index.html`, the decision in `F.diaryPull` (pure, tested). Only `date`, `time`, `food`, `amount`, `unit` are read; the other columns are the app's and are ignored when read back. Per id:
+- Not on the phone and never sent: a new row. The food is looked up like an inbox `log` line (own recipes and foods by exact name, then the search) with `amount` in `unit` (`g` by default). With `amount` empty, `food` can be written as `2 eggs` or `1 Croissant`. Empty `date` is today, empty `time` is now. The row keeps its id, whatever it looks like, and is written again with its values filled in.
+- On the phone, and its five columns differ from what the app last wrote (`kv.diarySeen`): edited on the sheet. Same food: date and time are taken, a new amount rescales the line's frozen values (as an edit on the phone does). Another food or unit: the line is rebuilt from that food. Before 1.5.0 nothing was noted, so for those rows "edited on the sheet" means the phone's row is unchanged since it was sent.
+- Edited on both sides: the sheet wins. Edited on the phone only: the phone's version is written.
+- Sent by the app and no longer in the tab: deleted on the sheet, removed from the phone. Deleted on the phone and untouched on the sheet: the push removes it. Not sent yet: never treated as deleted.
+- Guards: if the tab is gone or has no `id` column, nothing is deleted and everything is written again. More than 25 deletions in one sync (`MAX_SHEET_DELETES`) are taken as a mistake (a cleared tab): nothing is deleted on the phone, the rows are written back, and the More screen says so. Delete more in smaller steps, or with inbox `delete` rows.
+- A row that cannot be used is removed and appended again with `error`, and waits (still counted as present) until `error` is cleared. A row without an id cannot be matched and is only counted on the More screen. The same id twice: the lower row wins and the push leaves one.
 
 Copy tabs (app to sheet), one row per `id`, columns from `F.diaryRow`, `F.recipeRow`, `F.foodRow`. `F.syncPlan` compares fingerprints: a changed row is removed by id and appended again, a row deleted on the phone is removed. Progress is saved after each call, so an interrupted sync never appends a row twice.
 
@@ -107,11 +119,11 @@ Copy tabs (app to sheet), one row per `id`, columns from `F.diaryRow`, `F.recipe
 | `food` | The label text block, per serving, same as `#food=` links (see below). Same name as an existing food updates it. |
 | `recipe` | The recipe JSON block, same as below. All ingredients must resolve, or the row is refused. Same name updates the recipe. |
 | `log` | `390 g Mercimek`, `2 eggs`, `1 Croissant` (one serving of an own food), or `{"code":2683,"g":130}` / `{"name":"Mercimek","g":390}`. Own recipes and foods with that exact name come first, then the search. `date` (YYYY-MM-DD) and `time` (HH:MM) are optional: today and now by default. |
-| `delete` | An id from a copy tab (`e...` diary, `u...` packaged, `r...` recipe). |
+| `delete` | An id from a copy tab (`e...` diary, `u...` packaged, `r...` recipe, or any id of a Food diary row). |
 
 Order inside one sync: foods, recipes, deletes, then log lines, so a log line can name a food or recipe added in the same batch. Each row is its own save: a bad row does not block the others; it is removed and appended again with `error`, and rows with `error` are skipped until it is cleared. Log lines from the inbox carry `via: 'sheet'`. Their date and amount are written to the Food diary tab on the same sync, which is how to check them.
 
-For Claude writing to the sheet: the spreadsheet is "Kitchen app" in his Drive. Write plain values only (his Sheets locale is French: no formulas). Write `date` and `time` as text if possible; a cell the sheet turned into a date or time still works, because `read` sends it as `yyyy-MM-ddTHH:mm:ss` and the app takes the date or the time out of it.
+For Claude writing to the sheet: the spreadsheet is "Kitchen app" in his Drive. To log a meal, append a row to **Food diary** with a new unique `id` (for example `claude-20261217-1`), `date`, `time`, `food` and `amount` in grams (`unit` g), or `food` as `2 eggs` with `amount` empty; leave the other columns empty. To fix a line, change its `amount`, `date`, `time` or `food`; to remove it, delete the row. Never reuse an id. Do not clear the whole tab. Write plain values only (his Sheets locale is French: no formulas). Write `date` and `time` as text if possible; a cell the sheet turned into a date or time still works, because `read` sends it as `yyyy-MM-ddTHH:mm:ss` and the app takes the date or the time out of it.
 
 ### Rules that come from bugs in the old app
 - **Unknown is not zero.** A nutrient the source does not give is `null`, never 0. Sums count how many entries lacked it and the screen says so. The old app showed 327 kcal for a 690 kcal burrito because four ingredients had empty rows.
@@ -162,7 +174,7 @@ Built and tested in a sandbox, in desktop Chrome at phone size. Unproven until h
 4. The offline cache (`sw.js`) only runs over https, so the tests do not cover it.
 5. Search ranking for his own vocabulary. `STAPLES` in `logic.js` maps everyday words to the right database rows; extend it when he reports a food that is hard to find.
 6. Barcode reading uses Chrome's built-in `BarcodeDetector`, which Chrome on Android provides (through Google Play services) but desktop Linux Chromium does not: the tests play the reader. If his phone says it cannot read barcodes, typing the digits still works.
-7. The sheet sync was tested against the real `Code.gs` on fake Google services. That the phone's browser can call the Apps Script web app (text/plain POST, redirect followed) was never confirmed on the real deployment for the receipts app either. If **Sync now** says the sheet could not be reached, check the deployment is "Execute as: Me" and "Who has access: Anyone".
+7. The sheet sync was tested against the real `Code.gs` on fake Google services, including the Food diary read-back of 1.5.0 (rows added, edited, deleted, conflicts, error rows). That the phone's browser can call the Apps Script web app (text/plain POST, redirect followed) was never confirmed on the real deployment for the receipts app either. If **Sync now** says the sheet could not be reached, check the deployment is "Execute as: Me" and "Who has access: Anyone".
 
 ### Compared with other apps (benchmark, 2026-11-18)
 | | Cronometer | MyFitnessPal | MacroFactor | This app |

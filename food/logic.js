@@ -538,8 +538,56 @@ const F = (() => {
     const p = parseQuick(t); return p.query ? { code: null, query: p.query, parsed: p } : null;
   }
 
+  /* Dates and times read back from the sheet. A cell the sheet turned into a date or a time comes back
+     as 2026-11-29T00:00:00 or 1899-12-30T19:30:00. '' when it cannot be read. */
+  function sheetDate(v) { const m = String(v || '').trim().match(/^(\d{4}-\d{2}-\d{2})/); return m && !m[1].startsWith('1899') ? m[1] : ''; }
+  function sheetTime(v) { const m = String(v || '').trim().match(/(?:^|T)(\d{1,2})[:h](\d{2})/); return m ? m[1].padStart(2, '0') + ':' + m[2] : ''; }
+
+  /* ---------- Food diary tab, sheet to app (since 1.5.0) ----------
+     The columns a person or Claude may change in the Food diary tab: date, time, food, amount, unit.
+     The rest (how_much, source, nutrients) is written by the app and ignored when read back. */
+  function diaryKey(r) {
+    const a = r.amount === '' || r.amount === null || r.amount === undefined ? NaN : num(r.amount);
+    return [sheetDate(r.date), sheetTime(r.time), norm(r.food), isFinite(a) ? Math.round(a * 10) / 10 : '', String(r.unit || '').trim().toLowerCase()].join('|');
+  }
+  /* rows: the Food diary tab (tableRows). entries: the diary on the phone. sent: { id: hash } of rows the app wrote.
+     seen: { id: diaryKey } of the same rows as written. The sheet wins when both changed.
+     - a row whose id is not on the phone and was never sent: added on the sheet -> adds
+     - a row whose editable columns differ from what the app wrote: edited on the sheet -> edits
+     - an id the app sent that is no longer in the tab: deleted on the sheet -> deletes
+     - a row the app sent and then deleted on the phone, unchanged on the sheet: left alone (the push removes it)
+     - rows with an error wait for a fix (they still count as present); rows without an id cannot be matched.
+     rewrite: ids the sheet holds in a form the app did not note (duplicates, a sync cut off), to be written again. */
+  function diaryPull(rows, entries, sent, seen) {
+    sent = sent || {}; seen = seen || {};
+    const byId = new Map(entries.map(e => [e.id, e])), last = new Map(), count = {};
+    const out = { adds: [], edits: [], deletes: [], rewrite: [], waiting: 0, noId: 0 };
+    for (const r of rows) {
+      const id = String(r.id || '').trim();
+      if (!id) { out.noId++; continue; }
+      count[id] = (count[id] || 0) + 1; last.set(id, r);                 /* the same id twice: the lower row wins */
+    }
+    for (const [id, r] of last) {
+      if (r.error) { out.waiting++; continue; }
+      const k = diaryKey(r), e = byId.get(id);
+      if (!e) {
+        if (!sent[id] || (seen[id] && seen[id] !== k)) out.adds.push(r);
+        continue;
+      }
+      const appRow = diaryRow(e);
+      if (k !== diaryKey(appRow)) {
+        const sheetChanged = seen[id] ? seen[id] !== k : rowHash(appRow) === sent[id];
+        if (sheetChanged) { out.edits.push({ entry: e, row: r }); continue; }
+      }
+      if (!sent[id] || count[id] > 1) out.rewrite.push(id);
+    }
+    for (const e of entries) if (sent[e.id] && !last.has(e.id)) out.deletes.push(e.id);
+    return out;
+  }
+
   return { NUTRIENTS, KEYS, macroTargets, LABEL_KEYS, EXTRA_LABEL_KEYS, norm, num, parseQuick, density, pieceMeasure, amountFor, normCode,
     indexItem, search, scale, sum, recipePer100, round, parseLabel, servingToPer100, ymd, addDays, weekAverage, copyEntries,
-    logTable, dayTable, xlsx, TABS, diaryRow, recipeRow, foodRow, rowHash, syncPlan, tableRows, parseConnection, parseInboxLog };
+    logTable, dayTable, xlsx, TABS, diaryRow, recipeRow, foodRow, rowHash, syncPlan, tableRows, parseConnection, parseInboxLog,
+    sheetDate, sheetTime, diaryKey, diaryPull };
 })();
 if (typeof module !== 'undefined') module.exports = F;

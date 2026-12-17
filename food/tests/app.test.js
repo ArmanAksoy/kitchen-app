@@ -263,6 +263,47 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     assert.ok(!(await page.evaluate(i => S.log.some(e => e.id === i), id))); assert.ok(!tab('Food diary').some(r => r.id === id));
     await page.evaluate(() => { S.date = S.today; render(); });
   });
+  await step('sheet: rows added, edited or deleted in the Food diary tab change the phone; the sheet wins', async () => {
+    const token = backend.props.TOKEN, diary = () => book.getSheetByName('Food diary');
+    const setCell = (id, col, v) => { const sh = diary(), hd = sh.cells[0], r = sh.cells.findIndex((row, i) => i > 0 && String(row[hd.indexOf('id')]) === id); assert.ok(r > 0); sh.cells[r][hd.indexOf(col)] = v; };
+    const get = id => page.evaluate(i => S.log.find(e => e.id === i), id), rows = id => tab('Food diary').filter(r => r.id === id);
+    const before = await page.evaluate(() => S.log.length);
+    backend.call({ token, action: 'append', tab: 'Food diary', rows: [
+      { id: 'claude-1', date: '2026-12-01', time: '12:30', food: 'banana', amount: 130, unit: 'g' },
+      { id: 'claude-2', date: '2026-12-01', food: '2 eggs' },
+      { id: 'claude-3', date: '2026-12-01', food: 'zzqqxx nothing', amount: 100, unit: 'g' },
+      { food: 'a row with no id', amount: 10 }] });
+    await page.evaluate(() => syncNow(true));
+    assert.strictEqual(await page.evaluate(() => S.log.length), before + 2);
+    const banana = await get('claude-1');
+    assert.strictEqual(banana.date, '2026-12-01'); assert.strictEqual(banana.time, '12:30'); assert.strictEqual(banana.amount, 130); assert.ok(banana.nut.kcal > 100 && banana.nut.kcal < 130);
+    assert.ok((await get('claude-2')).amount > 60);                                                              // "2 eggs" is two eggs, not 2 g
+    assert.strictEqual(rows('claude-1').length, 1); assert.ok(rows('claude-1')[0].kcal_kcal > 100);               // the row is rewritten once, values filled in
+    assert.match(rows('claude-3')[0].error, /no food matches/);
+    await page.click('nav [data-view=more]'); assert.match(await page.textContent('#syncLine'), /2 Food diary rows could not be used/);
+    // edited on both sides: the sheet wins
+    await page.evaluate(async () => { const o = S.log.find(x => x.id === 'claude-1'), e = Object.assign({}, o, { amount: 150, qty: 150, nut: F.scale(o.nut, 150 / o.amount * 100) }); await dbWrite([['log', 'put', e]], true); S.log = S.log.filter(x => x.id !== e.id).concat([e]); });
+    setCell('claude-1', 'amount', 200); setCell('claude-1', 'time', '08:15');
+    backend.call({ token, action: 'remove', tab: 'Food diary', column: 'id', value: 'claude-2' });               // deleted in the sheet
+    setCell('claude-3', 'food', 'apple'); setCell('claude-3', 'error', '');                                     // fixed, error cleared
+    await page.evaluate(() => syncNow(false));
+    const b2 = await get('claude-1');
+    assert.strictEqual(b2.amount, 200); assert.strictEqual(b2.time, '08:15'); assert.ok(Math.abs(b2.nut.kcal - banana.nut.kcal * 200 / 130) < 0.01);
+    assert.strictEqual(rows('claude-1').length, 1); assert.strictEqual(rows('claude-1')[0].amount, 200);
+    assert.strictEqual(await get('claude-2'), undefined);
+    assert.ok((await get('claude-3')).nut.kcal > 0); assert.strictEqual(rows('claude-3')[0].error, '');
+    // a change made only on the phone is not undone by the sheet
+    await page.evaluate(async () => { const e = Object.assign({}, S.log.find(x => x.id === 'claude-3'), { time: '21:00' }); await dbWrite([['log', 'put', e]], true); S.log = S.log.filter(x => x.id !== e.id).concat([e]); });
+    await page.evaluate(() => syncNow(false));
+    assert.strictEqual((await get('claude-3')).time, '21:00'); assert.strictEqual(rows('claude-3')[0].time, '21:00');
+    // an inbox delete row works with an id the sheet gave
+    backend.call({ token, action: 'append', tab: 'Food inbox', rows: [{ id: 'c7', kind: 'delete', data: 'claude-3' }] });
+    await page.evaluate(() => syncNow(false));
+    assert.strictEqual(await get('claude-3'), undefined); assert.strictEqual(rows('claude-3').length, 0);
+    backend.call({ token, action: 'remove', tab: 'Food diary', column: 'food', value: 'a row with no id' });
+    await page.click('nav [data-view=today]'); await page.evaluate(() => { S.date = '2026-12-01'; render(); }); await shot('7-from-sheet');
+    await page.evaluate(() => { S.date = S.today; render(); });
+  });
   await step('sheet: offline is not an error the user has to handle; the token never goes into a backup file', async () => {
     sheetUp = false; await page.click('nav [data-view=more]');
     await page.evaluate(() => syncNow(false)); await page.click('nav [data-view=more]');
