@@ -551,6 +551,10 @@ const F = (() => {
   function foodRow(f) {
     const row = { id: f.id, name: f.name, barcode: f.code || '', unit: f.unit, serving: f.serving, serving_name: f.servingLabel || '', package: f.pack || '' };
     for (const k of LABEL_KEYS.concat(EXTRA_LABEL_KEYS)) row[k + '_per_serving'] = f.vals[k] === undefined ? '' : f.vals[k];
+    /* Since 1.6.0: who read the values, and which ones were estimated or taken from another of his foods. */
+    const src = (f.read && f.read.src) || {}, keys = w => Object.keys(src).filter(k => src[k] === w).join(', ');
+    row.read_by = f.read && f.read.by ? f.read.by + (f.read.model ? ' (' + f.read.model + ')' : '') : '';
+    row.estimated = keys('estimate'); row.from_saved_food = keys('match');
     return row;
   }
   /* A short fingerprint of a row, to send only what changed since the last sync. */

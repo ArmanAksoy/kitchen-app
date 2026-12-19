@@ -55,6 +55,8 @@ nav button.on{color:var(--acc);font-weight:650}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 .flag input{border-color:var(--warn)}
+.src{font-size:12px;color:var(--dim, #9aa3ad);margin:3px 2px 0;min-height:15px}.src.est{color:var(--warn)}
+.by{display:inline-block;border:1px solid #3a4452;border-radius:999px;padding:3px 10px;font-size:13px;margin:8px 0 2px}.by.ai{border-color:#2f6fb0;color:#9cc8f5}.by.ph{border-color:#6b5a2a;color:#f0d9a0}
 .note{background:#2a2416;border:1px solid #57481f;color:#f0d9a0;border-radius:12px;padding:10px 12px;font-size:14px;margin:10px 0}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(140px + env(safe-area-inset-bottom));background:#e9edf1;color:#14181d;padding:10px 16px;border-radius:20px;z-index:50;display:none;max-width:90vw;font-size:14px}
 .seg{display:flex;background:#11151a;border-radius:12px;padding:3px;margin-bottom:12px}
@@ -420,7 +422,7 @@ function renderFoods() {
       : '<div class="dim">No recipe yet. A recipe is entered once (ingredients by weight, then the cooked weight), and after that one portion is a single tap.</div>') + '</div>';
   } else {
     html += '<div class="grid2" style="margin-bottom:12px"><button class="primary" id="scan">Scan a label</button><button id="hand">Add by hand</button></div><div class="card">' + (S.foods.length ? '<ul class="list">' +
-      S.foods.slice().sort((a, b) => a.name.localeCompare(b.name)).map(f => '<li data-food="' + f.id + '"><div class="grow"><div class="ell">' + h(f.name) + '</div><div class="small dim">' + Math.round(f.vals.kcal || 0) + ' kcal per ' + h(f.servingLabel || 'serving') + ' (' + f.serving + ' ' + f.unit + ')</div></div></li>').join('') + '</ul>'
+      S.foods.slice().sort((a, b) => a.name.localeCompare(b.name)).map(f => '<li data-food="' + f.id + '"><div class="grow"><div class="ell">' + h(f.name) + '</div><div class="small dim">' + Math.round(f.vals.kcal || 0) + ' kcal per ' + h(f.servingLabel || 'serving') + ' (' + f.serving + ' ' + f.unit + ')' + (f.read && f.read.by ? ' · ' + h(BY[f.read.by] || f.read.by) + (f.read.src && Object.values(f.read.src).includes('estimate') ? ', some estimated' : '') : '') + '</div></div></li>').join('') + '</ul>'
       : '<div class="dim">Photograph the Nutrition Facts table of a package once. After that the product is in your list for good.</div>') + '</div>';
   }
   $('#main').innerHTML = html;
@@ -436,14 +438,28 @@ const LABEL_FIELDS = [['kcal', 'Calories', 'kcal'], ['fat', 'Fat', 'g'], ['satfa
 /* Only on "Supplemented Food Facts" tables. Shown in a folded section that opens when one is read. */
 const EXTRA_FIELDS = [['niacin', 'Niacin', 'mg'], ['pantothenic', 'Pantothenic acid', 'mg'], ['b6', 'Vitamin B6', 'mg'], ['b12', 'Vitamin B12', 'µg'], ['caffeine', 'Caffeine', 'mg']];
 const ALL_FIELDS = LABEL_FIELDS.concat(EXTRA_FIELDS);
-const fieldBox = ([k, n, u], f) => '<div id="box_' + k + '"><label>' + n + ' (' + u + ')</label><input id="v_' + k + '" type="number" inputmode="decimal" step="any" value="' + (f && f.vals[k] !== undefined && f.vals[k] !== null ? f.vals[k] : '') + '"></div>';
+const fieldBox = ([k, n, u], f) => '<div id="box_' + k + '"><label>' + n + ' (' + u + ')</label><input id="v_' + k + '" type="number" inputmode="decimal" step="any" value="' + (f && f.vals[k] !== undefined && f.vals[k] !== null ? f.vals[k] : '') + '"><div class="src" id="src_' + k + '"></div></div>';
+/* Where each value of the open form came from (since 1.6.0). Saved with the food as food.read:
+   { by: 'gemini' | 'phone' | 'text' | 'hand' | 'sheet', model, at, src: { key: 'photo' | 'match' | 'estimate' | 'phone' | 'text' | 'typed' } } */
+let L = null;
+const BY = { gemini: 'Gemini', phone: 'phone reader (offline)', text: 'pasted text', hand: 'typed by hand', sheet: 'Google Sheet' };
+const SRC = { photo: 'read from the label by Gemini', match: 'from your saved food', estimate: 'estimated by Gemini', phone: 'read by the phone reader', text: 'from pasted text', typed: 'typed by you' };
+function showSrc() {
+  for (const [k] of ALL_FIELDS) { const el = $('#src_' + k); if (!el) continue; const w = L && $('#v_' + k).value !== '' ? L.src[k] : '';
+    el.textContent = w ? SRC[w] || '' : ''; el.classList.toggle('est', w === 'estimate'); }
+}
+function byPill(read) {
+  if (!read || !read.by) return '';
+  const when = read.at ? ' · ' + new Date(read.at).toLocaleDateString() : '';
+  return '<div class="by ' + (read.by === 'gemini' ? 'ai' : read.by === 'phone' ? 'ph' : '') + '">Source: ' + h(BY[read.by] || read.by) + (read.by === 'gemini' && read.model ? ' (' + h(read.model) + ')' : '') + when + '</div>';
+}
 function openFoodForm(id, scanNow, name, code) {
   const f = id ? S.foods.find(x => x.id === id) : null;
   openOver('<div class="top"><button id="back" aria-label="Back">&#8249;</button><h1>' + (f ? 'Edit food' : 'New packaged food') + '</h1><span style="width:44px"></span></div>' +
     '<button id="shoot" style="width:100%">' + (f ? 'Read the label again from a photo' : 'Take a photo of the Nutrition Facts table') + '</button>' +
     '<input id="file" type="file" accept="image/*" capture="environment" style="display:none">' +
     '<details id="pasteBox" style="margin:10px 2px 0"><summary class="dim small">Or paste text: a block from a chat, or a nutrition table copied from a website</summary><textarea id="ptext" rows="5" style="margin-top:8px" placeholder="Name: ...&#10;Per 1 croissant (175 g)&#10;Calories 760&#10;Fat 49 g&#10;..."></textarea><button id="pfill" style="margin-top:8px;width:100%">Fill the form from this text</button></details>' +
-    '<div id="ocr" class="small dim" style="margin:8px 2px"></div><div id="lwarn"></div>' +
+    '<div id="bypill">' + (f ? byPill(f.read) : '') + '</div><div id="ocr" class="small dim" style="margin:8px 2px"></div><div id="lwarn"></div>' +
     '<label>Name</label><input id="fname" placeholder="Product name" value="' + h(f ? f.name : name || '') + '">' +
     '<label>Barcode (optional: next time, Scan barcode finds it)</label><div class="row"><input id="fcode" class="grow" inputmode="numeric" placeholder="Digits under the barcode" value="' + h(f ? f.code || '' : code || '') + '"><button id="fbscan" style="flex:none">Scan</button></div>' +
     '<input id="fbfile" type="file" accept="image/*" capture="environment" style="display:none">' +
@@ -464,6 +480,9 @@ function openFoodForm(id, scanNow, name, code) {
   $('#fbfile').onchange = async ev => { const file = ev.target.files[0]; ev.target.value = ''; if (!file) return;
     try { const c = await readBarcode(file); if (c) { $('#fcode').value = c; toast('Barcode read'); } else toast('No barcode found in that photo. Type the digits instead.'); } catch (e) { toast(e.message); } };
   if (f) $('#fdel').onclick = async () => { try { await dbWrite([['foods', 'delete', f.id]]); S.foods = S.foods.filter(x => x.id !== f.id); rebuildIndex(); closeOver(); render(); toast('Deleted. Past diary entries keep their numbers.'); } catch (e) { fail(e); } };
+  L = f && f.read ? JSON.parse(JSON.stringify(f.read)) : { by: 'hand', src: {} };
+  for (const [k] of ALL_FIELDS) $('#v_' + k).addEventListener('input', () => { L.src[k] = 'typed'; showSrc(); });
+  showSrc();
   if (scanNow) $('#file').click();
 }
 let ocrWorker = null;
@@ -494,7 +513,7 @@ async function readLabel(file) {
       texts.push((await ocrWorker.recognize(canvas)).data.text);
     }
     S.lastRead = texts;                        /* kept in memory only, shown by "What the reader saw" */
-    fillLabel(F.parseLabel(texts));
+    fillLabel(F.parseLabel(texts), 'phone');
     if (why) $('#ocr').insertAdjacentText('afterbegin', why);
   } catch (e) { console.error(e); ocrWorker = null; status('The reader stopped: ' + (e && e.message || e) + '. Type the numbers, or try another photo.'); }
 }
@@ -505,10 +524,10 @@ async function readLabelAI(file) {
   const data = canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
   const got = await api('ai', { images: [{ mimeType: 'image/jpeg', data }], prompt: F.labelPrompt(S.foods), json: true });
   S.lastRead = [got.text];
-  return F.readAI(got.text, S.foods);
+  return Object.assign(F.readAI(got.text, S.foods), { model: got.model || '' });
 }
 function fillAI(r) {
-  fillLabel(r);
+  fillLabel(r, 'gemini', r.model);
   if (r.name && (!$('#fname').value || r.match)) $('#fname').value = r.name;
   if (r.code && !$('#fcode').value) $('#fcode').value = r.code;
   if (r.pack && !$('#fpack').value) $('#fpack').value = r.pack;
@@ -523,7 +542,7 @@ function fillAI(r) {
 }
 /* Text instead of a photo: the same parser reads a block prepared in a chat or a table copied from a web page. */
 function fillFromText(text) {
-  const r = F.parseLabel(text); S.lastRead = [text]; fillLabel(r);
+  const r = F.parseLabel(text); S.lastRead = [text]; fillLabel(r, 'text');
   if (r.name) $('#fname').value = r.name;
 }
 /* A link can carry a food or a recipe after the # (that part never leaves the phone):
@@ -538,7 +557,10 @@ function openFromLink() {
   if (m[1] === 'food') { S.view = 'foods'; S.foodsTab = 'foods'; render(); openFoodForm(null, false); fillFromText(text); }
   else { S.view = 'foods'; S.foodsTab = 'recipes'; render(); openRecipe(null); pasteRecipe(text); }
 }
-function fillLabel(r) {
+function fillLabel(r, by, model) {
+  L = { by, model: model || '', at: Date.now(), src: {} };
+  for (const k of Object.keys(r.vals)) L.src[k] = r.src ? r.src[k] : by;
+  $('#bypill').innerHTML = byPill(L);
   for (const [k] of ALL_FIELDS) {
     const extra = F.EXTRA_LABEL_KEYS.includes(k);
     $('#v_' + k).value = r.vals[k] !== undefined ? r.vals[k] : '';
@@ -557,6 +579,7 @@ function fillLabel(r) {
   if (r.warnings.includes('energy')) w.push('The calories do not match the fat, carbohydrate and protein read. One of those four is probably misread.');
   if (r.warnings.includes('serving')) w.push('The serving size was not read. Type it: it is on the first line of the table ("Per ...").');
   $('#lwarn').innerHTML = w.map(x => '<div class="note">' + x + '</div>').join('');
+  showSrc();
 }
 function shrink(file, max, colour) {
   return new Promise((res, rej) => {
@@ -603,13 +626,15 @@ function buildFood(d, existing) {
   const same = existing || S.foods.find(x => F.norm(x.name) === F.norm(name)) || (code && S.foods.find(x => F.normCode(x.code) === code));
   const pack = Number(d.pack);
   const food = { id: same ? same.id : newId('u'), name, code, unit: d.unit === 'ml' ? 'ml' : 'g', serving, servingLabel: String(d.servingLabel || '').trim(), pack: pack > 0 ? pack : '', vals: d.vals,
-    per100: F.servingToPer100(d.vals, serving), source: 'label', created: same ? same.created : Date.now() };
+    per100: F.servingToPer100(d.vals, serving), source: 'label', read: d.read || null, created: same ? same.created : Date.now() };
   return { food, same };
 }
 async function saveFood(existing) {
   const vals = {};
   for (const [k] of ALL_FIELDS) { const v = $('#v_' + k).value; if (v !== '') vals[k] = parseFloat(v); }
-  const b = buildFood({ name: $('#fname').value, serving: parseFloat($('#serv').value), unit: $('#sunit').value, servingLabel: $('#slabel').value, pack: parseFloat($('#fpack').value), code: $('#fcode').value, vals }, existing);
+  const src = {}; for (const k of Object.keys(vals)) src[k] = (L && L.src[k]) || 'typed';
+  const read = { by: L && L.by || 'hand', model: L && L.model || '', at: L && L.at || Date.now(), src };
+  const b = buildFood({ name: $('#fname').value, serving: parseFloat($('#serv').value), unit: $('#sunit').value, servingLabel: $('#slabel').value, pack: parseFloat($('#fpack').value), code: $('#fcode').value, vals, read }, existing);
   if (b.error) return toast(b.error);
   const { food, same } = b, name = food.name;
   try {
@@ -964,7 +989,7 @@ async function inboxRow(row) {
   const kind = (row.kind || '').toLowerCase(), data = row.data || '';
   if (kind === 'food' || kind === 'packaged') {
     const r = F.parseLabel(data);
-    const b = buildFood({ name: r.name || row.name, serving: r.serving, unit: r.unit, servingLabel: r.servingLabel, pack: row.package, code: row.barcode, vals: r.vals });
+    const b = buildFood({ name: r.name || row.name, serving: r.serving, unit: r.unit, servingLabel: r.servingLabel, pack: row.package, code: row.barcode, vals: r.vals, read: { by: 'sheet', at: Date.now(), src: {} } });
     if (b.error) return b.error + ' (read ' + r.found + ' values)';
     await dbWrite([['foods', 'put', b.food]], true);
     S.foods = S.foods.filter(x => x.id !== b.food.id).concat([b.food]); rebuildIndex(); return '';

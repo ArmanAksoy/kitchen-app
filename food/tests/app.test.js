@@ -55,8 +55,13 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     const got = {}; for (const k of ['kcal', 'fat', 'satfat', 'carbs', 'sugars', 'protein', 'sodium', 'calcium']) got[k] = await page.inputValue('#v_' + k);
     console.log('     ' + JSON.stringify(got) + ' serving ' + await page.inputValue('#serv'));
     assert.strictEqual(got.kcal, '130'); assert.strictEqual(got.protein, '17'); assert.strictEqual(await page.inputValue('#serv'), '175');
+    assert.match(await page.textContent('#bypill'), /Source: phone reader \(offline\)/);
+    assert.strictEqual(await page.textContent('#src_kcal'), 'read by the phone reader');
+    await page.fill('#v_iron', '0.5'); assert.strictEqual(await page.textContent('#src_iron'), 'typed by you');
     await page.fill('#fname', 'Greek yogurt test'); await shot('3-label'); await page.click('#fsave');
     await page.waitForSelector('#amt'); assert.strictEqual(await page.inputValue('#amt'), '1');     // one serving by default
+    const saved = await page.evaluate(() => S.foods.find(f => f.name === 'Greek yogurt test').read);
+    assert.strictEqual(saved.by, 'phone'); assert.strictEqual(saved.src.kcal, 'phone'); assert.strictEqual(saved.src.iron, 'typed');
     await page.click('[data-frac="0.5"]'); assert.strictEqual(await page.inputValue('#amt'), '0.5'); assert.match(await page.textContent('#preview'), /\b65\b/);
     await page.selectOption('#unit', '-1'); assert.strictEqual(await page.inputValue('#amt'), '87.5');    // switching to grams keeps what was eaten
     assert.match(await page.textContent('#amtLabel'), /How much \(g\)/);
@@ -322,6 +327,9 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     assert.ok(await page.$eval('#box_iron', e => e.classList.contains('flag'))); assert.ok(!await page.$eval('#box_kcal', e => e.classList.contains('flag')));
     assert.strictEqual(await page.inputValue('#fname'), 'greek yogurt TEST');
     assert.match(await page.textContent('#ocr'), /read 3 values[\s\S]*estimated/);
+    assert.match(await page.textContent('#bypill'), /Source: Gemini \(gemini-flash-latest\)/);
+    assert.strictEqual(await page.textContent('#src_kcal'), 'read from the label by Gemini');
+    assert.strictEqual(await page.textContent('#src_iron'), 'estimated by Gemini');
     await shot('7-gemini');
     // Gemini failing falls back to the reader on the phone, with the reason shown
     gemini = () => ({ code: 400, body: { error: { message: 'API key not valid' } } });
@@ -329,7 +337,22 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     await page.waitForFunction(() => /Read \d+ of|No numbers|stopped/.test(document.querySelector('#ocr').textContent), null, { timeout: 120000 });
     assert.match(await page.textContent('#ocr'), /Gemini could not read it \(Gemini API error 400: API key not valid\)/);
     assert.strictEqual(await page.inputValue('#v_kcal'), '130');
-    await page.click('#back'); gemini = null; delete backend.props.GEMINI_API_KEY;
+    assert.match(await page.textContent('#bypill'), /phone reader/); assert.strictEqual(await page.textContent('#src_kcal'), 'read by the phone reader');
+    // a Gemini read is saved with its sources, shown in the list and on reopening, and sent to the sheet
+    gemini = () => ({ code: 200, body: { candidates: [{ content: { parts: [{ text: JSON.stringify({ name: 'Gemini bar', serving: 40, unit: 'g',
+      printed: { kcal: 190, protein: 10 }, match: null, estimated: { fibre: 3 } }) }] } }] } });
+    await page.setInputFiles('#file', path.join(__dirname, 'label-sample.jpg'));
+    await page.waitForFunction(() => /Gemini (read|found|could)/.test(document.querySelector('#ocr').textContent));
+    await page.fill('#fname', 'Gemini bar'); await page.click('#fsave'); await page.waitForSelector('#over.on', { state: 'detached' });
+    const bar = await page.evaluate(() => S.foods.find(f => f.name === 'Gemini bar').read);
+    assert.strictEqual(bar.by, 'gemini'); assert.strictEqual(bar.src.fibre, 'estimate'); assert.strictEqual(bar.src.kcal, 'photo');
+    assert.match(await page.textContent('#main'), /Gemini bar[\s\S]*Gemini, some estimated/);
+    await page.click('[data-food] >> text=Gemini bar'); assert.match(await page.textContent('#bypill'), /Source: Gemini/);
+    assert.strictEqual(await page.textContent('#src_fibre'), 'estimated by Gemini'); await page.click('#back');
+    await page.evaluate(() => syncNow(false));
+    const row = tab('Food packaged').find(r => r.name === 'Gemini bar');
+    assert.match(row.read_by, /^gemini/); assert.strictEqual(row.estimated, 'fibre');
+    gemini = null; delete backend.props.GEMINI_API_KEY;
   });
   await step('sheet: offline is not an error the user has to handle; the token never goes into a backup file', async () => {
     sheetUp = false; await page.click('nav [data-view=more]');
