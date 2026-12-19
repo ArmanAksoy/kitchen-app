@@ -4,7 +4,7 @@ A phone app that records what Arman eats, with calories, macros, vitamins and mi
 
     https://armanaksoy.github.io/kitchen-app/food/
 
-There is no account and no AI service. The food database, the label reader and all the data sit on the phone. Once the app has been opened one time with a connection, it works offline.
+There is no account. The food database, the label reader and all the data sit on the phone. Since 1.6.0, when the Google Sheet is connected and the phone is online, a label photo is read by Google's Gemini through the same Apps Script web app (see below); otherwise the reader on the phone does it, as before. Once the app has been opened one time with a connection, it works offline.
 
 Optional since 1.4.0: the app keeps a copy in his Google Sheet ("Kitchen app") and takes in what is added to its Food inbox tab, so Claude can add foods, recipes and meals there directly. Since 1.5.0 the Food diary tab syncs both ways: what is added, changed or deleted there comes back to the phone. It goes through the Apps Script web app already set up for the receipts app at the root of the repo; that is the only thing the two apps share. Without a connection, nothing leaves the phone.
 
@@ -19,6 +19,7 @@ Optional since 1.4.0: the app keeps a copy in his Google Sheet ("Kitchen app") a
 - **Type it**: tap **Add food** and type `130 g banana`, `2 eggs`, `poutine`. Pick the line, check the amount, **Add**. English and French both work. Kitchen measures work too (since 1.3.0): `2 tbsp peanut butter`, `½ cup rice`, `1/2 avocado`, `2 slices bread`, `3 small eggs`. A spoon or a cup is turned into grams with that food's own weight per ml (2 tbsp of oil is 27.4 g, not 30); the screen says so, and says when a food has no volume measure.
 - **Barcode** (since 1.3.0): **Add food > Scan barcode**, photograph the barcode. The first time, the app opens a new packaged food with the barcode filled in: photograph its Nutrition Facts table and Save. After that, the barcode goes straight to the amount screen. Typing the digits in the search box finds it too. The barcode is read on the phone and only matched against your own foods.
 - **Packaged food**: **Add food > Scan a label**, photograph the Nutrition Facts table flat and without glare, type the product name, **Save**. Boxes outlined in yellow were not read or look wrong: compare those with the package. This is done once per product.
+  - Since 1.6.0, with the Google Sheet connected and internet on, the photo goes to Gemini instead. It (1) reads what is printed, (2) recognises a product you already have (same barcode, or same product, brand and flavour) and fills what the photo did not show from it, and (3) estimates only what is still missing. Estimated boxes are outlined in yellow. The line above the form says how many values came from each. If Gemini fails, the reader on the phone takes over by itself and says why. The photo is not kept.
 - **Batch cooking**: **My foods > New recipe**. Add each ingredient with its raw weight, then the cooked weight of the whole batch and the weight of one portion. After that, logging a portion is one tap.
 
 When nothing is typed, the Add screen shows three lists (since 1.1.0):
@@ -76,6 +77,7 @@ Read this before changing anything, together with `../CLAUDE.md` for who the own
 - He does not fill databases. The food database ships with the app.
 - The Google Drive route of the old app (files dropped in a folder, a trigger every 5 minutes) was slow and tiresome. Export is a file, on demand.
 - November 30, 2026: he asked for the app to sync with a Google Sheet when it can, so that Claude can enter things directly instead of him going through the app each time. Both ways, same sheet and backend as the receipts app. The phone stays the source of truth and works offline.
+- December 19, 2026 (1.6.0): he found the phone reader mediocre and asked for image recognition AI, using Google AI (Gemini, his existing key) with an automatic model alias so Google updates do not break it. Agreed order: read what the photo shows, match an older entry when the product is known, estimate the rest only when no data is available. This relaxes "no external AI" for label photos only, and only when connected; offline the phone reader stays.
 - December 17, 2026 (1.5.0): the Food diary tab syncs both ways, so Claude can log food straight into it. Rows added there become entries, edited rows change them, deleted rows are removed from the phone. Matched by `id`; the sheet wins when both sides differ. The Food inbox stays as it was.
 
 ### Files
@@ -166,6 +168,9 @@ The recipe screen accepts a block prepared in a chat (all or nothing):
 ### Regenerating `cnf.js`
 The official files are on open.canada.ca ("Canadian Nutrient File"). The build reads `Food_Name.csv`, `Nutrient_Amount.csv`, `Measure_Name.csv` and `Measure_Weight_Conversion.csv` (measure type 6 only), keeps the 37 nutrient codes whose keys are listed in `logic.js`, and drops foods without an energy value. The 2026 files used here were taken from a public GitHub mirror (emilyziraldo/cnf2026-dashboard) because the build sandbox could not reach canada.ca. Spot checks (banana 89 kcal, 2% milk 47 kcal per 100 g) are plausible, but the file was not compared line by line with the official download.
 
+### Label photos read by Gemini (since 1.6.0)
+`readLabel` in `index.html` tries `readLabelAI` first when `conn()` is set and the phone is online, and falls back to Tesseract on any error. The photo is sent in colour (1600 px JPEG) through the receipts backend's `ai` action, so the key stays in Script Properties and the model is `Code.gs`'s automatic `gemini-flash-latest` with its fallback to the newest plain Flash models. No `Code.gs` change, nothing to redeploy. The prompt is `F.labelPrompt(S.foods)` (his packaged food names, barcodes and servings are listed so the model can name an exact match). The model returns `printed`, `match` and `estimated` separately and `F.readAI` merges them in his order: photo, then the matched food (only when the serving size is the same), then estimates. Estimated keys go in `warnings`, so the form outlines them. "What Gemini answered" shows the raw reply.
+
 ### Not verified on the real phone
 Built and tested in a sandbox, in desktop Chrome at phone size. Unproven until he uses it:
 1. Label reading on real photos. One real photo so far (2026-11-12, a Red Bull can held in a hand: curved, glossy, "Supplemented Food Facts" layout). Version 1.0.0 did not read it on his phone; the same photo in the sandbox gave 6 values, so the phone-side cause is unknown. Since 1.0.2 the photo is turned to grey levels and read twice (page segmentation 11, then 3), the two readings are merged by `F.parseLabel`, and the added vitamins and caffeine are captured: that photo now gives all 7 printed values plus 4 added ones. The scan screen has a "What the reader saw" link showing the raw text; ask him for a screenshot of it when a label reads badly. His photos are not committed (this repo is public); the raw text of that reading is a test case in `logic.test.js`.
@@ -175,6 +180,7 @@ Built and tested in a sandbox, in desktop Chrome at phone size. Unproven until h
 5. Search ranking for his own vocabulary. `STAPLES` in `logic.js` maps everyday words to the right database rows; extend it when he reports a food that is hard to find.
 6. Barcode reading uses Chrome's built-in `BarcodeDetector`, which Chrome on Android provides (through Google Play services) but desktop Linux Chromium does not: the tests play the reader. If his phone says it cannot read barcodes, typing the digits still works.
 7. The sheet sync was tested against the real `Code.gs` on fake Google services, including the Food diary read-back of 1.5.0 (rows added, edited, deleted, conflicts, error rows). That the phone's browser can call the Apps Script web app (text/plain POST, redirect followed) was never confirmed on the real deployment for the receipts app either. If **Sync now** says the sheet could not be reached, check the deployment is "Execute as: Me" and "Who has access: Anyone".
+8. Gemini label reading (1.6.0) was tested only with canned answers. Real reading quality, speed through Apps Script, and whether his Apps Script deployment still answers `ai` calls are unproven. If it fails, the phone reader takes over and the reason is shown above the form.
 
 ### Compared with other apps (benchmark, 2026-11-18)
 | | Cronometer | MyFitnessPal | MacroFactor | This app |
@@ -186,7 +192,7 @@ Built and tested in a sandbox, in desktop Chrome at phone size. Unproven until h
 | Micronutrients | 80+ | paid | some | 37 |
 | Trends | yes | paid | yes | 7-day average only (1.3.0) |
 | Works offline, no account | no | no | no | yes |
-| AI photo / voice logging | paid | paid | yes | no, by his choice |
+| AI photo / voice logging | paid | paid | yes | label photos via Gemini when connected (1.6.0) |
 
 What the others have that this app still lacks: a large branded barcode database (needs an outside service, against his independence rule), meal groups (breakfast, lunch...), and charts over weeks.
 

@@ -341,7 +341,10 @@ const F = (() => {
       }
     }
     res.found = Object.keys(res.vals).length;
-
+    return labelChecks(res);
+  }
+  /* Sanity checks shared by the phone reader and the Gemini reader. Adds to res.warnings, sets per100. */
+  function labelChecks(res) {
     const v = res.vals;
     if (v.kcal !== undefined && v.protein !== undefined && v.carbs !== undefined && v.fat !== undefined) {
       const est = 4 * v.protein + 4 * v.carbs + 9 * v.fat;
@@ -352,6 +355,69 @@ const F = (() => {
     if (!res.serving) res.warnings.push('serving');
     if (res.serving) res.per100 = servingToPer100(res.vals, res.serving);
     return res;
+  }
+
+  /* ---------- label photo read by Gemini (since 1.6.0) ----------
+     The order Arman asked for: read what the photo shows, take what is missing from a food he already has
+     when it is the same product, and estimate only what is still missing. The model is asked for the three
+     parts separately and the merge happens here, so the order cannot be bent by the model. */
+  const AI_UNITS = { kcal: 'kcal', fat: 'g', satfat: 'g', transfat: 'g', carbs: 'g', fibre: 'g', sugars: 'g', protein: 'g', chol: 'mg',
+    sodium: 'mg', potassium: 'mg', calcium: 'mg', iron: 'mg', niacin: 'mg', pantothenic: 'mg', b6: 'mg', b12: 'µg', caffeine: 'mg' };
+  function labelPrompt(foods) {
+    const mine = (foods || []).slice(0, 400).map(f => '- ' + JSON.stringify(f.name) + (f.code ? ' barcode ' + f.code : '') + ', serving ' + f.serving + ' ' + f.unit).join('\n');
+    return [
+      'You read one photo for a food diary kept in Canada (labels in English, French or both). Work in this order.',
+      '',
+      '1. READ. Copy what is printed: the Nutrition Facts table (Valeur nutritive) per serving as printed, the product name with brand',
+      '   and flavour, the barcode digits, the serving size and the whole package size. Put in "printed" only numbers you can actually',
+      '   read on the photo. Never guess there. When only a % daily value is printed for a nutrient, leave it out of "printed".',
+      '',
+      '2. MATCH. These are the packaged foods the owner already has:',
+      mine || '(none yet)',
+      '   If the photo is the same product as one of them (same barcode, or same product, brand and flavour), set "match" to its name',
+      '   copied exactly from the list. A product that is only similar is not a match: then "match" is null.',
+      '',
+      '3. ESTIMATE. Only for nutrients that are neither in "printed" nor in the matched food, give your best estimate for the same',
+      '   serving in "estimated" (a printed % daily value converted to an amount counts as an estimate). If the photo shows no',
+      '   Nutrition Facts table at all (a plain food or a dish), estimate everything for one sensible serving and set',
+      '   "serving_estimated" to true.',
+      '',
+      'Nutrient keys and units: ' + Object.keys(AI_UNITS).map(k => k + ' (' + AI_UNITS[k] + ')').join(', ') + '.',
+      'kcal is Calories. carbs is total carbohydrate. Use numbers, not text. Leave out keys you have nothing for.',
+      '',
+      'Reply with JSON only, in this shape:',
+      '{"name": "", "barcode": "", "serving": 0, "unit": "g or ml", "serving_label": "as printed, e.g. 3/4 cup", "package": 0,',
+      ' "serving_estimated": false, "printed": {"kcal": 0}, "match": null, "estimated": {}}'
+    ].join('\n');
+  }
+  /* text: the model's answer. foods: his packaged foods. Returns the shape of parseLabel, plus name, code, pack,
+     match (the food, or null) and src: for each value, 'photo', 'match' or 'estimate'. Estimated values are listed
+     in warnings so the form outlines them. Throws when the answer is not usable. */
+  function readAI(text, foods) {
+    let a;
+    try { a = JSON.parse(String(text || '').replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '')); } catch (e) { a = null; }
+    if (!a || typeof a !== 'object') throw new Error('the answer was not readable');
+    const pos = x => { const n = typeof x === 'number' ? x : num(String(x === undefined || x === null ? '' : x)); return isFinite(n) && n >= 0 && x !== '' && x !== null ? n : undefined; };
+    const pick = o => { const out = {}; if (o && typeof o === 'object') for (const k of Object.keys(AI_UNITS)) { const n = pos(o[k]); if (n !== undefined) out[k] = n; } return out; };
+    const printed = pick(a.printed), estimated = pick(a.estimated);
+    const code = normCode(a.barcode);
+    const match = (foods || []).find(f => a.match && f.name === String(a.match).trim()) || (foods || []).find(f => a.match && norm(f.name) === norm(a.match))
+      || (code && (foods || []).find(f => normCode(f.code) === code)) || null;
+    const res = { serving: null, unit: 'g', servingLabel: '', vals: {}, per100: null, found: 0, warnings: [], name: '', code: code || '', pack: '', match, src: {} };
+    const serving = pos(a.serving);
+    if (serving > 0) { res.serving = serving; res.unit = a.unit === 'ml' ? 'ml' : 'g'; res.servingLabel = String(a.serving_label || '').trim(); if (a.serving_estimated) res.warnings.push('servingsize'); }
+    else if (match) { res.serving = match.serving; res.unit = match.unit; res.servingLabel = match.servingLabel || ''; }
+    /* Values from the matched food only fit when the serving is the same. */
+    const sameServing = match && res.serving === match.serving && res.unit === match.unit;
+    for (const k of Object.keys(AI_UNITS)) {
+      if (printed[k] !== undefined) { res.vals[k] = printed[k]; res.src[k] = 'photo'; }
+      else if (sameServing && match.vals && match.vals[k] !== undefined && match.vals[k] !== null && match.vals[k] !== '') { res.vals[k] = Number(match.vals[k]); res.src[k] = 'match'; }
+      else if (estimated[k] !== undefined) { res.vals[k] = estimated[k]; res.src[k] = 'estimate'; res.warnings.push(k); }
+    }
+    res.name = match ? match.name : String(a.name || '').trim();
+    const pack = pos(a.package); res.pack = pack > 0 ? pack : (match && match.pack > 0 ? match.pack : '');
+    res.found = Object.keys(res.vals).length;
+    return labelChecks(res);
   }
   /* vals are per serving; result is per 100 g or ml, with null for everything a label does not carry. */
   function servingToPer100(vals, serving) {
@@ -586,7 +652,7 @@ const F = (() => {
   }
 
   return { NUTRIENTS, KEYS, macroTargets, LABEL_KEYS, EXTRA_LABEL_KEYS, norm, num, parseQuick, density, pieceMeasure, amountFor, normCode,
-    indexItem, search, scale, sum, recipePer100, round, parseLabel, servingToPer100, ymd, addDays, weekAverage, copyEntries,
+    indexItem, search, scale, sum, recipePer100, round, parseLabel, labelPrompt, readAI, servingToPer100, ymd, addDays, weekAverage, copyEntries,
     logTable, dayTable, xlsx, TABS, diaryRow, recipeRow, foodRow, rowHash, syncPlan, tableRows, parseConnection, parseInboxLog,
     sheetDate, sheetTime, diaryKey, diaryPull };
 })();

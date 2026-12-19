@@ -16,7 +16,8 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
   /* Chrome on Android reads barcodes on the phone (BarcodeDetector); desktop Chromium has no reader, so the test plays it. */
   await ctx.addInitScript(() => { window.BarcodeDetector = class { static async getSupportedFormats() { return ['ean_13', 'upc_a']; }
     async detect() { return window.__barcode ? [{ rawValue: window.__barcode }] : []; } }; });
-  const backend = loadBackend({ props: {} }); backend.gs.setup();
+  let gemini = null;                                                 /* fake Gemini answer, set by the Gemini label test */
+  const backend = loadBackend({ props: {}, fetch: (u, p) => gemini ? gemini(u, p) : { code: 500, body: '{"error":{"message":"no fake fetch"}}' } }); backend.gs.setup();
   const book = backend.books[backend.props.SHEET_ID], tab = n => (book.getSheetByName(n) ? book.getSheetByName(n).records() : []);
   let sheetUp = true;
   await ctx.route(SHEET_URL, async route => {
@@ -303,6 +304,32 @@ const server = http.createServer((q, r) => { const f = path.join(root, decodeURI
     backend.call({ token, action: 'remove', tab: 'Food diary', column: 'food', value: 'a row with no id' });
     await page.click('nav [data-view=today]'); await page.evaluate(() => { S.date = '2026-12-01'; render(); }); await shot('7-from-sheet');
     await page.evaluate(() => { S.date = S.today; render(); });
+  });
+  await step('sheet connected: a label photo is read by Gemini first, matched to a known food, the rest estimated', async () => {
+    let sent = null;
+    backend.props.GEMINI_API_KEY = 'test-key';
+    gemini = (u, p) => { sent = JSON.parse(p.payload); return { code: 200, body: { candidates: [{ content: { parts: [{ text: JSON.stringify({
+      name: 'Yogourt grec', barcode: '', serving: 175, unit: 'g', serving_label: '3/4 cup', package: 650,
+      printed: { kcal: 130, protein: 17, carbs: 9 }, match: 'greek yogurt TEST', estimated: { iron: 0.1, kcal: 999 } }) }] } }] } }; };
+    await page.click('nav [data-view=foods]'); await page.click('[data-tab=foods]'); await page.click('#hand');
+    await page.setInputFiles('#file', path.join(__dirname, 'label-sample.jpg'));
+    await page.waitForFunction(() => /Gemini (read|found|could)/.test(document.querySelector('#ocr').textContent));
+    assert.ok(sent.contents[0].parts[0].inline_data.data.length > 1000);                       // the photo went, in colour JPEG
+    assert.match(sent.contents[0].parts[1].text, /"greek yogurt TEST"/);                         // with his own food names
+    assert.strictEqual(sent.generationConfig.responseMimeType, 'application/json');
+    assert.match(sent.contents[0].parts[1].text, /MATCH/);
+    assert.strictEqual(await page.inputValue('#v_kcal'), '130'); assert.strictEqual(await page.inputValue('#v_iron'), '0.1');
+    assert.ok(await page.$eval('#box_iron', e => e.classList.contains('flag'))); assert.ok(!await page.$eval('#box_kcal', e => e.classList.contains('flag')));
+    assert.strictEqual(await page.inputValue('#fname'), 'greek yogurt TEST');
+    assert.match(await page.textContent('#ocr'), /read 3 values[\s\S]*estimated/);
+    await shot('7-gemini');
+    // Gemini failing falls back to the reader on the phone, with the reason shown
+    gemini = () => ({ code: 400, body: { error: { message: 'API key not valid' } } });
+    await page.setInputFiles('#file', path.join(__dirname, 'label-sample.jpg'));
+    await page.waitForFunction(() => /Read \d+ of|No numbers|stopped/.test(document.querySelector('#ocr').textContent), null, { timeout: 120000 });
+    assert.match(await page.textContent('#ocr'), /Gemini could not read it \(Gemini API error 400: API key not valid\)/);
+    assert.strictEqual(await page.inputValue('#v_kcal'), '130');
+    await page.click('#back'); gemini = null; delete backend.props.GEMINI_API_KEY;
   });
   await step('sheet: offline is not an error the user has to handle; the token never goes into a backup file', async () => {
     sheetUp = false; await page.click('nav [data-view=more]');
