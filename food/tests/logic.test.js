@@ -229,5 +229,31 @@ t('Food diary tab read back: added, edited, deleted, and the sheet wins', () => 
   p = F.diaryPull(sheet, [Object.assign({}, a, { amount: 200 }), b, c], sent, {}); assert.deepStrictEqual(p.edits, []);
   assert.strictEqual(F.sheetTime('7h05'), '07:05'); assert.strictEqual(F.sheetDate('1899-12-30T07:05:00'), ''); assert.strictEqual(F.sheetDate('hier'), '');
 });
+t('Gemini label answer: printed first, then his matching food, estimates only for the rest', () => {
+  const mine = [{ id: 'u1', name: 'Oikos Greek yogurt vanilla', code: '0068200010311', serving: 175, unit: 'g', servingLabel: '3/4 cup', pack: 650,
+    vals: { kcal: 130, fat: 0, carbs: 13, sugars: 11, protein: 17, sodium: 65, calcium: 180, potassium: 250 } }];
+  const p = F.labelPrompt(mine);
+  assert.match(p, /"Oikos Greek yogurt vanilla" barcode 0068200010311, serving 175 g/); assert.match(p, /READ[\s\S]*MATCH[\s\S]*ESTIMATE/);
+  // matched: printed values win, missing ones come from his food, only what neither has is estimated
+  let r = F.readAI('```json\n' + JSON.stringify({ name: 'Oikos vanille', barcode: '', serving: 175, unit: 'g', printed: { kcal: 140, protein: 17, fat: '0', carbs: 14, sugars: 12 },
+    match: 'Oikos Greek yogurt vanilla', estimated: { sodium: 999, iron: 0.1, calcium: 999 } }) + '\n```', mine);
+  assert.strictEqual(r.match.id, 'u1'); assert.strictEqual(r.name, 'Oikos Greek yogurt vanilla');
+  assert.strictEqual(r.vals.kcal, 140); assert.strictEqual(r.src.kcal, 'photo'); assert.strictEqual(r.vals.fat, 0);
+  assert.strictEqual(r.vals.sodium, 65); assert.strictEqual(r.src.sodium, 'match'); assert.strictEqual(r.vals.calcium, 180);
+  assert.strictEqual(r.vals.iron, 0.1); assert.strictEqual(r.src.iron, 'estimate'); assert.ok(r.warnings.includes('iron')); assert.ok(!r.warnings.includes('sodium'));
+  assert.strictEqual(r.pack, 650); assert.strictEqual(r.per100.kcal, 80);
+  // a name that is not exactly in his list matches nothing; a known barcode does
+  r = F.readAI(JSON.stringify({ name: 'Other yogurt', serving: 100, unit: 'g', printed: { kcal: 90 }, match: 'Some yogurt', estimated: { protein: 5 } }), mine);
+  assert.strictEqual(r.match, null); assert.strictEqual(r.name, 'Other yogurt'); assert.strictEqual(r.src.protein, 'estimate');
+  r = F.readAI(JSON.stringify({ barcode: '068200010311', printed: {}, match: null, estimated: {} }), mine);
+  assert.strictEqual(r.match.id, 'u1'); assert.strictEqual(r.serving, 175); assert.strictEqual(r.vals.kcal, 130);       // nothing printed: all from his food
+  // a different serving size: his food's numbers would be wrong, so they are not used
+  r = F.readAI(JSON.stringify({ serving: 100, unit: 'g', printed: { kcal: 74 }, match: 'Oikos Greek yogurt vanilla', estimated: { protein: 9.7 } }), mine);
+  assert.strictEqual(r.src.protein, 'estimate');
+  // no table (a plain food): everything estimated, the serving too; junk is ignored
+  r = F.readAI(JSON.stringify({ name: 'Apple', serving: 182, unit: 'g', serving_estimated: true, printed: { kcal: 'n/a', bogus: 5 }, estimated: { kcal: 95, carbs: 25, protein: -1 } }), []);
+  assert.deepStrictEqual(Object.keys(r.vals).sort(), ['carbs', 'kcal']); assert.ok(r.warnings.includes('servingsize')); assert.ok(r.warnings.includes('kcal'));
+  assert.throws(() => F.readAI('Sorry, I cannot help', mine), /not readable/);
+});
 console.log(n + ' logic tests passed');
 for (const q of (process.env.SHOW || '').split(';').filter(Boolean)) console.log(q, '->', top(q));

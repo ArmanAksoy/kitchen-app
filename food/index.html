@@ -81,7 +81,7 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
 <div class="sheetbg" id="sheetbg"><div class="sheet" id="sheet"></div></div>
 <div id="toast"></div>
 
-<script src="logic.js?v=1.5.0"></script>
+<script src="logic.js?v=1.6.0"></script>
 <script src="cnf.js"></script>
 <script>
 'use strict';
@@ -89,8 +89,9 @@ label{display:block;font-size:13px;color:var(--dim);margin:10px 0 4px}
    All arithmetic and parsing is in logic.js (global F). The food database is cnf.js (global CNF).
    Everything the user enters stays on this device, in IndexedDB. See README.md.
    Optional since 1.4.0: a copy goes to his Google Sheet when there is a connection (see "Google Sheet sync").
-   Since 1.5.0 the Food diary tab syncs both ways: rows added, edited or deleted there change the phone. */
-const VERSION = '1.5.0';
+   Since 1.5.0 the Food diary tab syncs both ways: rows added, edited or deleted there change the phone.
+   Since 1.6.0 a label photo is read by Gemini (through the same web app) when connected, by the phone reader otherwise. */
+const VERSION = '1.6.0';
 const $ = s => document.querySelector(s);
 const h = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { foods: [], recipes: [], log: [], kv: {}, date: F.ymd(new Date()), today: F.ymd(new Date()), view: 'today', index: [], cnf: new Map(), foodsTab: 'recipes' };
@@ -468,8 +469,15 @@ function openFoodForm(id, scanNow, name, code) {
 let ocrWorker = null;
 async function readLabel(file) {
   const status = m => { if ($('#ocr')) $('#ocr').textContent = m; };
+  /* Gemini first (since 1.6.0) when the sheet is connected and the phone is online; the reader on the phone otherwise,
+     or when Gemini fails. */
+  let why = '';
+  if (conn() && navigator.onLine !== false) {
+    try { status('Reading the photo with Gemini...'); return fillAI(await readLabelAI(file)); }
+    catch (e) { console.warn(e); why = 'Gemini could not read it (' + (e && e.message || e) + '). '; }
+  }
   try {
-    status('Preparing the photo...');
+    status(why + 'Preparing the photo...');
     const canvas = await shrink(file, 2000);
     if (!ocrWorker) {
       status('Loading the reader (about 8 MB, the first time only)...');
@@ -481,13 +489,37 @@ async function readLabel(file) {
        curved or glossy label where the columns drift apart; mode 3 (page layout) is better on flat ones. */
     const texts = [];
     for (const mode of ['11', '3']) {
-      status('Reading the label on this phone (' + (texts.length + 1) + ' of 2)...');
+      status(why + 'Reading the label on this phone (' + (texts.length + 1) + ' of 2)...');
       await ocrWorker.setParameters({ tessedit_pageseg_mode: mode });
       texts.push((await ocrWorker.recognize(canvas)).data.text);
     }
     S.lastRead = texts;                        /* kept in memory only, shown by "What the reader saw" */
     fillLabel(F.parseLabel(texts));
+    if (why) $('#ocr').insertAdjacentText('afterbegin', why);
   } catch (e) { console.error(e); ocrWorker = null; status('The reader stopped: ' + (e && e.message || e) + '. Type the numbers, or try another photo.'); }
+}
+/* The photo goes, in colour, through the Apps Script web app of the receipts app (action "ai", the Gemini key stays
+   there). It is not kept anywhere. Returns what F.readAI makes of the answer. */
+async function readLabelAI(file) {
+  const canvas = await shrink(file, 1600, true);
+  const data = canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+  const got = await api('ai', { images: [{ mimeType: 'image/jpeg', data }], prompt: F.labelPrompt(S.foods), json: true });
+  S.lastRead = [got.text];
+  return F.readAI(got.text, S.foods);
+}
+function fillAI(r) {
+  fillLabel(r);
+  if (r.name && (!$('#fname').value || r.match)) $('#fname').value = r.name;
+  if (r.code && !$('#fcode').value) $('#fcode').value = r.code;
+  if (r.pack && !$('#fpack').value) $('#fpack').value = r.pack;
+  const count = w => LABEL_FIELDS.concat(EXTRA_FIELDS).filter(([k]) => r.src[k] === w).length;
+  const photo = count('photo'), match = count('match'), est = count('estimate');
+  const said = [photo ? 'Gemini read ' + photo + ' value' + (photo > 1 ? 's' : '') + ' from the photo' : 'Gemini found no printed values in the photo'];
+  if (match) said.push('took ' + match + ' from your "' + h(r.match.name) + '"');
+  if (est) said.push('estimated ' + est + ' (outlined in yellow: ' + (est > 1 ? 'check them' : 'check it') + ' against the package if you can)');
+  $('#ocr').innerHTML = said.join(', ') + '.' + (r.match ? ' It looks like your "' + h(r.match.name) + '": saving updates that food.' : '') +
+    ' <button class="link" id="saw" style="padding:0">What Gemini answered</button>';
+  $('#saw').onclick = () => openSheet('<h1>What Gemini answered</h1><pre style="white-space:pre-wrap;font-size:12px;max-height:60vh;overflow:auto">' + h((S.lastRead || []).join('\n')) + '</pre><button id="sawOk" style="width:100%">Close</button>') || ($('#sawOk').onclick = closeSheet);
 }
 /* Text instead of a photo: the same parser reads a block prepared in a chat or a table copied from a web page. */
 function fillFromText(text) {
@@ -526,12 +558,13 @@ function fillLabel(r) {
   if (r.warnings.includes('serving')) w.push('The serving size was not read. Type it: it is on the first line of the table ("Per ...").');
   $('#lwarn').innerHTML = w.map(x => '<div class="note">' + x + '</div>').join('');
 }
-function shrink(file, max) {
+function shrink(file, max, colour) {
   return new Promise((res, rej) => {
     const img = new Image(), url = URL.createObjectURL(file);
     img.onload = () => { const k = Math.min(1, max / Math.max(img.width, img.height)); const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
       const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);     /* the photo itself is never stored */
       /* Grey levels only: colour reflections on cans and glossy bags confuse the reader. */
+      if (colour) return res(c);
       const px = ctx.getImageData(0, 0, c.width, c.height), d = px.data;
       for (let i = 0; i < d.length; i += 4) d[i] = d[i + 1] = d[i + 2] = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
       ctx.putImageData(px, 0, 0); res(c); };
